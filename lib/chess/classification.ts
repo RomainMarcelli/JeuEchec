@@ -1,4 +1,4 @@
-import { Chess } from "chess.js";
+﻿import { Chess } from "chess.js";
 import { MoveQuality } from "@/lib/types";
 
 // Simplified material model for brilliant-move heuristic.
@@ -93,5 +93,32 @@ export function qualityLabel(quality: MoveQuality): string {
       return "Brillant";
     default:
       return quality;
+  }
+}
+
+export interface QualityPresentation {
+  label: string;
+  icon: string;
+  colorClass: string;
+}
+
+export function qualityPresentation(quality: MoveQuality): QualityPresentation {
+  switch (quality) {
+    case "brilliant":
+      return { label: "Brillant", icon: "!!", colorClass: "quality-brilliant" };
+    case "best":
+      return { label: "Meilleur coup", icon: "\u2605", colorClass: "quality-best" };
+    case "excellent":
+      return { label: "Excellent", icon: "+", colorClass: "quality-excellent" };
+    case "good":
+      return { label: "Bon", icon: "\u2713", colorClass: "quality-good" };
+    case "inaccuracy":
+      return { label: "Imprecision", icon: "?!", colorClass: "quality-inaccuracy" };
+    case "mistake":
+      return { label: "Erreur", icon: "?", colorClass: "quality-mistake" };
+    case "blunder":
+      return { label: "Gaffe", icon: "??", colorClass: "quality-blunder" };
+    default:
+      return { label: quality, icon: "\u2022", colorClass: "" };
   }
 }

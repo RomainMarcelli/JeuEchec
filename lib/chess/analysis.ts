@@ -106,3 +106,22 @@ export function summarizeAnalysis(analysis: MoveAnalysis[]): Record<string, numb
     return acc;
   }, {});
 }
+
+export function explainMoveInSimpleLanguage(move: MoveAnalysis): string {
+  if (move.quality === "best" || move.quality === "excellent") {
+    return "Ce coup maintenait la meilleure dynamique et limitait les contre-jeux adverses.";
+  }
+  if (move.quality === "brilliant") {
+    return "Ce coup brillant propose un sacrifice temporaire pour obtenir un avantage tactique durable.";
+  }
+  if (move.delta <= 80) {
+    return "Le coup joue est correct mais une suite plus active existait pour garder l'initiative.";
+  }
+  if (move.delta <= 180) {
+    return "Le coup laisse une opportunite tactique a l'adversaire et perd une partie de l'avantage.";
+  }
+  if (move.delta <= 320) {
+    return "Le coup affaiblit clairement la position. Le meilleur coup consolidait le roi et l'activite des pieces.";
+  }
+  return "Ce coup est une gaffe importante. Le meilleur coup permettait d'eviter une perte materielle ou un plan forcant.";
+}

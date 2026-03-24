@@ -1,44 +1,53 @@
-﻿import { NextRequest, NextResponse } from "next/server";
+import { NextRequest, NextResponse } from "next/server";
+import { getSessionUser } from "@/lib/auth";
 import { db, ensureSchema } from "@/lib/db";
 
 export const runtime = "nodejs";
 
-// Ensure there is always one persistent player profile row.
-function getOrCreateProfile() {
+// Ensure each authenticated user owns a persistent profile row.
+function getOrCreateProfile(userId: number) {
   ensureSchema();
 
   const existing = db
-    .prepare("SELECT id, initialElo, currentElo FROM profile WHERE id = 1")
-    .get() as { id: number; initialElo: number; currentElo: number } | undefined;
+    .prepare("SELECT id, initialElo, currentElo FROM user_profiles WHERE userId = @userId")
+    .get({ userId }) as { id: number; initialElo: number; currentElo: number } | undefined;
 
   if (existing) {
     return existing;
   }
 
   const now = new Date().toISOString();
-  db.prepare(
+  const insert = db
+    .prepare(
+      `
+      INSERT INTO user_profiles (userId, initialElo, currentElo, createdAt, updatedAt)
+      VALUES (@userId, @initialElo, @currentElo, @createdAt, @updatedAt)
     `
-      INSERT INTO profile (id, initialElo, currentElo, createdAt, updatedAt)
-      VALUES (1, @initialElo, @currentElo, @createdAt, @updatedAt)
-    `
-  ).run({
-    initialElo: 1200,
-    currentElo: 1200,
-    createdAt: now,
-    updatedAt: now
-  });
+    )
+    .run({
+      userId,
+      initialElo: 1200,
+      currentElo: 1200,
+      createdAt: now,
+      updatedAt: now
+    });
 
   return {
-    id: 1,
+    id: Number(insert.lastInsertRowid),
     initialElo: 1200,
     currentElo: 1200
   };
 }
 
-export async function GET() {
+export async function GET(request: NextRequest) {
   try {
+    const user = getSessionUser(request);
+    if (!user) {
+      return NextResponse.json({ message: "Non authentifie." }, { status: 401 });
+    }
+
     ensureSchema();
-    const profile = getOrCreateProfile();
+    const profile = getOrCreateProfile(user.id);
     return NextResponse.json(profile);
   } catch (error) {
     return NextResponse.json(
@@ -53,6 +62,11 @@ export async function GET() {
 
 export async function POST(request: NextRequest) {
   try {
+    const user = getSessionUser(request);
+    if (!user) {
+      return NextResponse.json({ message: "Non authentifie." }, { status: 401 });
+    }
+
     ensureSchema();
 
     const body = (await request.json()) as { initialElo?: number; currentElo?: number };
@@ -60,15 +74,18 @@ export async function POST(request: NextRequest) {
     const currentElo = Math.max(100, Math.min(3500, Number(body.currentElo ?? initialElo)));
     const now = new Date().toISOString();
 
-    const exists = db.prepare("SELECT 1 FROM profile WHERE id = 1").get();
+    const existing = db
+      .prepare("SELECT id FROM user_profiles WHERE userId = @userId")
+      .get({ userId: user.id }) as { id: number } | undefined;
 
-    if (!exists) {
+    if (!existing) {
       db.prepare(
         `
-          INSERT INTO profile (id, initialElo, currentElo, createdAt, updatedAt)
-          VALUES (1, @initialElo, @currentElo, @createdAt, @updatedAt)
+          INSERT INTO user_profiles (userId, initialElo, currentElo, createdAt, updatedAt)
+          VALUES (@userId, @initialElo, @currentElo, @createdAt, @updatedAt)
         `
       ).run({
+        userId: user.id,
         initialElo,
         currentElo,
         createdAt: now,
@@ -77,11 +94,12 @@ export async function POST(request: NextRequest) {
     } else {
       db.prepare(
         `
-          UPDATE profile
+          UPDATE user_profiles
           SET initialElo = @initialElo, currentElo = @currentElo, updatedAt = @updatedAt
-          WHERE id = 1
+          WHERE userId = @userId
         `
       ).run({
+        userId: user.id,
         initialElo,
         currentElo,
         updatedAt: now
@@ -89,8 +107,8 @@ export async function POST(request: NextRequest) {
     }
 
     const profile = db
-      .prepare("SELECT id, initialElo, currentElo FROM profile WHERE id = 1")
-      .get() as { id: number; initialElo: number; currentElo: number };
+      .prepare("SELECT id, initialElo, currentElo FROM user_profiles WHERE userId = @userId")
+      .get({ userId: user.id }) as { id: number; initialElo: number; currentElo: number };
 
     return NextResponse.json(profile);
   } catch (error) {

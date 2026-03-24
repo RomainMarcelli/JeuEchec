@@ -1,17 +1,23 @@
-﻿"use client";
+
+"use client";
 
 import dynamic from "next/dynamic";
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { Chess, Move, Square } from "chess.js";
 import clsx from "clsx";
-import { EvaluationChart } from "@/components/chess/EvaluationChart";
 import { PromotionDialog } from "@/components/chess/PromotionDialog";
+import { GameEndEffects } from "@/components/chess/GameEndEffects";
+import { PostGameInsightsModal } from "@/components/chess/PostGameInsightsModal";
+import { LeftSidebar, type AppSection } from "@/components/chess/LeftSidebar";
+import { AdvantageBar } from "@/components/chess/AdvantageBar";
+import { CapturedPieces } from "@/components/chess/CapturedPieces";
+import { ReviewTimeline } from "@/components/chess/ReviewTimeline";
+import { EvaluationChart } from "@/components/chess/EvaluationChart";
 import { analyzeGame, summarizeAnalysis } from "@/lib/chess/analysis";
-import { qualityLabel } from "@/lib/chess/classification";
 import { detectOpening } from "@/lib/openings";
 import { playSound, setSoundEnabled } from "@/lib/sounds";
 import { stockfishClient } from "@/lib/stockfish/client";
-import { GameResult, MoveAnalysis, ProfileResponse, StoredGame } from "@/lib/types";
+import { AuthUser, GameResult, MoveAnalysis, ProfileResponse, StoredGame } from "@/lib/types";
 
 const Chessboard = dynamic(() => import("react-chessboard").then((module) => module.Chessboard), {
   ssr: false
@@ -19,6 +25,7 @@ const Chessboard = dynamic(() => import("react-chessboard").then((module) => mod
 
 const DEFAULT_BOT_ELO = Number(process.env.NEXT_PUBLIC_DEFAULT_BOT_ELO ?? "600");
 const ENGINE_DEBUG = process.env.NEXT_PUBLIC_ENGINE_DEBUG === "1";
+const HISTORY_RESET_KEY = "echec-history-reset-v2";
 
 type PromotionChoice = {
   from: Square;
@@ -26,9 +33,34 @@ type PromotionChoice = {
   color: "w" | "b";
 };
 
-/**
- * Map bot ELO to practical Stockfish knobs.
- */
+type TargetHint = {
+  to: Square;
+  capture: boolean;
+};
+
+type CapturedState = {
+  byWhite: string[];
+  byBlack: string[];
+  whiteAdvantage: number;
+  blackAdvantage: number;
+};
+
+const PIECE_VALUES: Record<string, number> = {
+  p: 1,
+  n: 3,
+  b: 3,
+  r: 5,
+  q: 9
+};
+
+const START_COUNTS: Record<string, number> = {
+  p: 8,
+  n: 2,
+  b: 2,
+  r: 2,
+  q: 1
+};
+
 function getBotConfig(elo: number) {
   const clamped = Math.max(600, Math.min(2800, elo));
   const ratio = (clamped - 600) / 2200;
@@ -39,16 +71,10 @@ function getBotConfig(elo: number) {
   };
 }
 
-/**
- * Convert verbose move into UCI format for replay/storage.
- */
 function toUci(move: Move): string {
   return `${move.from}${move.to}${move.promotion ?? ""}`;
 }
 
-/**
- * Resolve result from white player perspective.
- */
 function getGameResultFromWhitePerspective(game: Chess): GameResult {
   if (game.isCheckmate()) {
     return game.turn() === "b" ? "win" : "loss";
@@ -56,9 +82,6 @@ function getGameResultFromWhitePerspective(game: Chess): GameResult {
   return "draw";
 }
 
-/**
- * Build user-facing status line.
- */
 function getStatus(game: Chess, botThinking: boolean): string {
   if (game.isCheckmate()) {
     return `Echec et mat. ${game.turn() === "w" ? "Noir" : "Blanc"} gagne.`;
@@ -84,9 +107,10 @@ function getStatus(game: Chess, botThinking: boolean): string {
   return `Au trait: ${game.turn() === "w" ? "blanc" : "noir"}.`;
 }
 
-/**
- * Tiny fetch helper with typed JSON response.
- */
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 async function fetchJson<T>(url: string, options?: RequestInit): Promise<T> {
   const response = await fetch(url, options);
   if (!response.ok) {
@@ -95,37 +119,153 @@ async function fetchJson<T>(url: string, options?: RequestInit): Promise<T> {
   return (await response.json()) as T;
 }
 
+function parseUci(uci: string): { from: Square; to: Square; promotion?: "q" | "r" | "b" | "n" } | null {
+  if (!uci || uci.length < 4) {
+    return null;
+  }
+  const promotion = uci[4];
+  return {
+    from: uci.slice(0, 2) as Square,
+    to: uci.slice(2, 4) as Square,
+    promotion: promotion && ["q", "r", "b", "n"].includes(promotion) ? (promotion as "q" | "r" | "b" | "n") : undefined
+  };
+}
+
+function buildReviewFen(moves: string[], ply: number): string {
+  const replay = new Chess();
+  for (let i = 0; i < Math.min(ply, moves.length); i += 1) {
+    const parsed = parseUci(moves[i]);
+    if (!parsed) {
+      continue;
+    }
+    replay.move(parsed);
+  }
+  return replay.fen();
+}
+
+function deriveSanMoves(storedGame: StoredGame | null): string[] {
+  if (!storedGame) {
+    return [];
+  }
+  if (storedGame.analysis.length === storedGame.moves.length) {
+    return storedGame.analysis.map((row) => row.moveSan);
+  }
+
+  const replay = new Chess();
+  const san: string[] = [];
+  for (const uci of storedGame.moves) {
+    const parsed = parseUci(uci);
+    if (!parsed) {
+      san.push(uci);
+      continue;
+    }
+    const move = replay.move(parsed);
+    san.push(move?.san ?? uci);
+  }
+  return san;
+}
+
+function computeCapturedState(fen: string): CapturedState {
+  const chess = new Chess(fen);
+  const current = {
+    w: { p: 0, n: 0, b: 0, r: 0, q: 0 },
+    b: { p: 0, n: 0, b: 0, r: 0, q: 0 }
+  };
+
+  chess
+    .board()
+    .flat()
+    .forEach((piece) => {
+      if (!piece || piece.type === "k") {
+        return;
+      }
+      current[piece.color][piece.type] += 1;
+    });
+
+  const priority = ["q", "r", "b", "n", "p"];
+  const capturedByWhite: string[] = [];
+  const capturedByBlack: string[] = [];
+
+  for (const piece of priority) {
+    const blackMissing = START_COUNTS[piece] - current.b[piece as keyof typeof current.b];
+    const whiteMissing = START_COUNTS[piece] - current.w[piece as keyof typeof current.w];
+
+    for (let i = 0; i < blackMissing; i += 1) {
+      capturedByWhite.push(piece);
+    }
+    for (let i = 0; i < whiteMissing; i += 1) {
+      capturedByBlack.push(piece);
+    }
+  }
+
+  const whiteMaterial = capturedByWhite.reduce((sum, piece) => sum + PIECE_VALUES[piece], 0);
+  const blackMaterial = capturedByBlack.reduce((sum, piece) => sum + PIECE_VALUES[piece], 0);
+
+  return {
+    byWhite: capturedByWhite,
+    byBlack: capturedByBlack,
+    whiteAdvantage: Math.max(0, whiteMaterial - blackMaterial),
+    blackAdvantage: Math.max(0, blackMaterial - whiteMaterial)
+  };
+}
+
+interface AuthFormState {
+  username: string;
+  email: string;
+  password: string;
+}
+
 export function ChessApp() {
   const gameRef = useRef(new Chess());
   const finalizedRef = useRef(false);
   const isMountedRef = useRef(true);
-  const playAreaRef = useRef<HTMLDivElement | null>(null);
+  const botTurnIdRef = useRef(0);
+  const boardStageRef = useRef<HTMLDivElement | null>(null);
 
   const [fen, setFen] = useState(gameRef.current.fen());
   const [moves, setMoves] = useState<Move[]>([]);
   const [selectedSquare, setSelectedSquare] = useState<Square | null>(null);
-  const [possibleSquares, setPossibleSquares] = useState<Square[]>([]);
+  const [targetHints, setTargetHints] = useState<TargetHint[]>([]);
   const [promotion, setPromotion] = useState<PromotionChoice | null>(null);
-  const [botElo, setBotElo] = useState(Number.isFinite(DEFAULT_BOT_ELO) ? DEFAULT_BOT_ELO : 1400);
+
+  const [botElo, setBotElo] = useState(Number.isFinite(DEFAULT_BOT_ELO) ? DEFAULT_BOT_ELO : 600);
   const [botThinking, setBotThinking] = useState(false);
   const [isReplaying, setIsReplaying] = useState(false);
   const [lastReplayMoves, setLastReplayMoves] = useState<string[]>([]);
+
   const [analysis, setAnalysis] = useState<MoveAnalysis[]>([]);
   const [analysisProgress, setAnalysisProgress] = useState<{ done: number; total: number } | null>(null);
+  const [analysisPly, setAnalysisPly] = useState<number | null>(null);
+  const [liveEvalCp, setLiveEvalCp] = useState(0);
+
   const [profile, setProfile] = useState<ProfileResponse | null>(null);
   const [history, setHistory] = useState<StoredGame[]>([]);
+
+  const [authUser, setAuthUser] = useState<AuthUser | null>(null);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [authMode, setAuthMode] = useState<"login" | "register">("login");
+  const [authForm, setAuthForm] = useState<AuthFormState>({ username: "", email: "", password: "" });
+
   const [error, setError] = useState<string | null>(null);
   const [isDark, setIsDark] = useState(true);
   const [isSoundOn, setIsSoundOn] = useState(false);
-  const [isNativeFullscreen, setIsNativeFullscreen] = useState(false);
-  const [isFallbackFullscreen, setIsFallbackFullscreen] = useState(false);
-  const botTurnIdRef = useRef(0);
 
-  const isFullscreenMode = isNativeFullscreen || isFallbackFullscreen;
+  const [showEndFx, setShowEndFx] = useState(false);
+  const [gameResult, setGameResult] = useState<GameResult | null>(null);
+  const [showInsights, setShowInsights] = useState(false);
+  const [insightsView, setInsightsView] = useState<"summary" | "full">("summary");
 
-  /**
-   * Sync React state with chess.js mutable game object.
-   */
+  const [activeSection, setActiveSection] = useState<AppSection>("play");
+  const [isFocusMode, setIsFocusMode] = useState(false);
+  const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
+  const [boardSize, setBoardSize] = useState(680);
+
+  const [reviewGame, setReviewGame] = useState<StoredGame | null>(null);
+  const [reviewPly, setReviewPly] = useState(0);
+  const [isResettingHistory, setIsResettingHistory] = useState(false);
+
+  const isReviewMode = Boolean(reviewGame);
+
   const refreshState = useCallback(() => {
     if (!isMountedRef.current) {
       return;
@@ -144,29 +284,78 @@ export function ChessApp() {
     setHistory(games);
   }, []);
 
+  const reloadPlayerData = useCallback(async () => {
+    await Promise.all([loadProfile(), loadHistory()]);
+  }, [loadHistory, loadProfile]);
+
   useEffect(() => {
     isMountedRef.current = true;
-    void Promise.all([loadProfile(), loadHistory()]).catch((err) => {
-      setError(err instanceof Error ? err.message : "Impossible de charger les donnees initiales.");
-    });
-    const soundPref = window.localStorage.getItem("echec-sound") === "on";
-    if (soundPref) {
-      playSound("start");
-    }
+
+    const bootstrap = async () => {
+      try {
+        const meResponse = await fetch("/api/auth/me", { cache: "no-store" });
+        if (!meResponse.ok) {
+          setAuthUser(null);
+          setProfile(null);
+          setHistory([]);
+          return;
+        }
+
+        const me = (await meResponse.json()) as { user: AuthUser };
+        setAuthUser(me.user);
+        await reloadPlayerData();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Impossible de charger les donnees initiales.");
+      } finally {
+        setAuthLoading(false);
+      }
+    };
+
+    void bootstrap();
+
     return () => {
       isMountedRef.current = false;
       stockfishClient.dispose();
     };
-  }, [loadHistory, loadProfile]);
+  }, [reloadPlayerData]);
+
+  useEffect(() => {
+    if (!authUser) {
+      return;
+    }
+
+    const shouldReset = window.localStorage.getItem(HISTORY_RESET_KEY) !== "done";
+    if (!shouldReset) {
+      return;
+    }
+
+    let cancelled = false;
+    const resetOnce = async () => {
+      try {
+        await fetchJson<{ ok: true; deleted: number }>("/api/games", { method: "DELETE" });
+        if (!cancelled) {
+          await loadHistory();
+        }
+      } catch {
+        // Skip hard failure on first run.
+      } finally {
+        window.localStorage.setItem(HISTORY_RESET_KEY, "done");
+      }
+    };
+
+    void resetOnce();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [authUser, loadHistory]);
 
   useEffect(() => {
     const savedTheme = window.localStorage.getItem("echec-theme");
     const dark = savedTheme ? savedTheme === "dark" : true;
     setIsDark(dark);
     document.documentElement.classList.toggle("dark", dark);
-  }, []);
 
-  useEffect(() => {
     const savedSound = window.localStorage.getItem("echec-sound");
     const soundOn = savedSound ? savedSound === "on" : false;
     setIsSoundOn(soundOn);
@@ -184,31 +373,76 @@ export function ChessApp() {
   }, [isSoundOn]);
 
   useEffect(() => {
-    const onFullscreenChange = () => {
-      setIsNativeFullscreen(Boolean(document.fullscreenElement));
-    };
-    document.addEventListener("fullscreenchange", onFullscreenChange);
-    return () => document.removeEventListener("fullscreenchange", onFullscreenChange);
-  }, []);
-
-  useEffect(() => {
-    if (!isFallbackFullscreen) {
-      document.body.style.overflow = "";
+    if (!boardStageRef.current) {
       return;
     }
-    document.body.style.overflow = "hidden";
-    return () => {
-      document.body.style.overflow = "";
+
+    const node = boardStageRef.current;
+    const updateBoardSize = () => {
+      const rect = node.getBoundingClientRect();
+      const next = Math.floor(Math.min(rect.width, rect.height));
+      if (!Number.isFinite(next) || next <= 0) {
+        return;
+      }
+      const minSize = isFocusMode ? 420 : 340;
+      const maxSize = isFocusMode ? 1120 : 980;
+      setBoardSize(Math.max(minSize, Math.min(maxSize, next)));
     };
-  }, [isFallbackFullscreen]);
+
+    updateBoardSize();
+    const observer = new ResizeObserver(updateBoardSize);
+    observer.observe(node);
+    window.addEventListener("resize", updateBoardSize);
+
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", updateBoardSize);
+    };
+  }, [isFocusMode]);
+
+  const reviewFen = useMemo(() => {
+    if (!reviewGame) {
+      return null;
+    }
+    return buildReviewFen(reviewGame.moves, reviewPly);
+  }, [reviewGame, reviewPly]);
+
+  const analysisSource = reviewGame?.analysis ?? analysis;
+  const analysisPreviewFen = useMemo(() => {
+    if (reviewGame || !analysisPly || !analysisSource[analysisPly - 1]) {
+      return null;
+    }
+    return analysisSource[analysisPly - 1].fenAfter;
+  }, [analysisPly, analysisSource, reviewGame]);
+
+  const displayFen = reviewFen ?? analysisPreviewFen ?? fen;
+  const capturedState = useMemo(() => computeCapturedState(displayFen), [displayFen]);
 
   const opening = useMemo(() => detectOpening(moves.map((move) => move.san)), [moves]);
-  const status = getStatus(gameRef.current, botThinking);
-  const analysisSummary = useMemo(() => summarizeAnalysis(analysis), [analysis]);
+  const liveStatus = getStatus(gameRef.current, botThinking);
+  const status = isReviewMode
+    ? `Mode review - coup ${reviewPly}/${reviewGame?.moves.length ?? 0}`
+    : analysisPly
+      ? `Analyse - coup ${analysisPly}/${analysisSource.length}`
+      : liveStatus;
 
-  /**
-   * Generic move executor for player/bot.
-   */
+  const reviewSanMoves = useMemo(() => deriveSanMoves(reviewGame), [reviewGame]);
+  const displaySanMoves = isReviewMode ? reviewSanMoves.slice(0, reviewPly) : moves.map((move) => move.san);
+
+  const analysisSummary = useMemo(() => summarizeAnalysis(analysisSource), [analysisSource]);
+
+  const displayEvalCp = useMemo(() => {
+    if (isReviewMode) {
+      const row = reviewGame?.analysis[Math.max(0, reviewPly - 1)];
+      return row ? Math.round(row.evalWhite) : 0;
+    }
+    if (analysisPly) {
+      const row = analysisSource[analysisPly - 1];
+      return row ? Math.round(row.evalWhite) : 0;
+    }
+    return liveEvalCp;
+  }, [analysisPly, analysisSource, liveEvalCp, isReviewMode, reviewGame, reviewPly]);
+
   const makeMove = useCallback(
     (input: { from: Square; to: Square; promotion?: "q" | "r" | "b" | "n" }, byBot = false): boolean => {
       const game = gameRef.current;
@@ -222,7 +456,8 @@ export function ChessApp() {
         playSound(sound);
 
         setSelectedSquare(null);
-        setPossibleSquares([]);
+        setTargetHints([]);
+        setAnalysisPly(null);
         refreshState();
 
         if (game.isGameOver()) {
@@ -239,19 +474,17 @@ export function ChessApp() {
     [refreshState]
   );
 
-  /**
-   * Click selection for legal targets highlight.
-   */
   const handleSquareSelection = useCallback(
     (square: string) => {
-      if (botThinking || isReplaying || gameRef.current.turn() !== "w") {
+      if (!authUser || botThinking || isReplaying || gameRef.current.turn() !== "w" || isReviewMode || analysisPly) {
         return;
       }
 
       const sq = square as Square;
       const game = gameRef.current;
 
-      if (selectedSquare && possibleSquares.includes(sq)) {
+      const directTarget = targetHints.find((hint) => hint.to === sq);
+      if (selectedSquare && directTarget) {
         const selectedPiece = game.get(selectedSquare);
         const isPromotion = selectedPiece?.type === "p" && selectedSquare[1] === "7" && sq[1] === "8";
 
@@ -265,31 +498,32 @@ export function ChessApp() {
 
       if (selectedSquare === sq) {
         setSelectedSquare(null);
-        setPossibleSquares([]);
+        setTargetHints([]);
         return;
       }
 
       const piece = game.get(sq);
-
       if (!piece || piece.color !== "w") {
         setSelectedSquare(null);
-        setPossibleSquares([]);
+        setTargetHints([]);
         return;
       }
 
-      const legal = game.moves({ square: sq, verbose: true }).map((move) => move.to);
+      const legal = game.moves({ square: sq, verbose: true });
       setSelectedSquare(sq);
-      setPossibleSquares(legal);
+      setTargetHints(
+        legal.map((move) => ({
+          to: move.to,
+          capture: Boolean(move.captured) || move.flags.includes("e") || move.flags.includes("c")
+        }))
+      );
     },
-    [botThinking, isReplaying, makeMove, possibleSquares, selectedSquare]
+    [analysisPly, authUser, botThinking, isReplaying, isReviewMode, makeMove, selectedSquare, targetHints]
   );
 
-  /**
-   * Drag and drop handler for white user side.
-   */
   const handlePlayerDrop = useCallback(
     (sourceSquare: string, targetSquare: string, piece: string) => {
-      if (botThinking || isReplaying || gameRef.current.turn() !== "w") {
+      if (!authUser || botThinking || isReplaying || gameRef.current.turn() !== "w" || isReviewMode || analysisPly) {
         return false;
       }
 
@@ -304,12 +538,9 @@ export function ChessApp() {
 
       return makeMove({ from, to });
     },
-    [botThinking, isReplaying, makeMove]
+    [analysisPly, authUser, botThinking, isReplaying, isReviewMode, makeMove]
   );
 
-  /**
-   * Persist finished game and update ELO/profile.
-   */
   const saveFinishedGame = useCallback(
     async (analysisRows: MoveAnalysis[]) => {
       const game = gameRef.current;
@@ -336,11 +567,8 @@ export function ChessApp() {
     [botElo, loadHistory, moves, opening]
   );
 
-  /**
-   * Compute deep post-game analysis and suggestions.
-   */
   const runPostGameAnalysis = useCallback(async () => {
-    if (finalizedRef.current) {
+    if (finalizedRef.current || !authUser) {
       return;
     }
     finalizedRef.current = true;
@@ -348,37 +576,84 @@ export function ChessApp() {
     const currentMoves = gameRef.current.history({ verbose: true });
     setLastReplayMoves(currentMoves.map((move) => toUci(move)));
 
+    const result = getGameResultFromWhitePerspective(gameRef.current);
+    setGameResult(result);
+    setShowEndFx(true);
+
     if (!currentMoves.length) {
+      await delay(1800);
+      setShowEndFx(false);
+      setShowInsights(true);
       return;
     }
 
     try {
       setAnalysisProgress({ done: 0, total: currentMoves.length });
-      const rows = await analyzeGame({
+
+      const analysisPromise = analyzeGame({
         moves: currentMoves,
+        depth: 8,
+        movetime: 70,
         onProgress: (done, total) => setAnalysisProgress({ done, total })
+      }).then(async (rows) => {
+        setAnalysis(rows);
+        await saveFinishedGame(rows);
       });
-      setAnalysis(rows);
-      await saveFinishedGame(rows);
+
+      await Promise.all([analysisPromise, delay(1800)]);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Analyse post-partie indisponible.");
     } finally {
       setAnalysisProgress(null);
+      setShowEndFx(false);
+      setShowInsights(true);
+      setInsightsView("summary");
+      setActiveSection("analysis");
     }
-  }, [saveFinishedGame]);
+  }, [authUser, saveFinishedGame]);
 
   useEffect(() => {
-    if (gameRef.current.isGameOver()) {
+    if (gameRef.current.isGameOver() && !isReviewMode) {
       void runPostGameAnalysis();
     }
-  }, [fen, runPostGameAnalysis]);
+  }, [fen, isReviewMode, runPostGameAnalysis]);
 
-  /**
-   * Bot loop: ask Stockfish for best move when black to move.
-   */
+  // Keep the advantage bar reactive without slowing down the bot turn.
+  useEffect(() => {
+    if (!authUser || isReviewMode || analysisPly) {
+      return;
+    }
+    if (botThinking || isReplaying || gameRef.current.turn() !== "w") {
+      return;
+    }
+
+    let cancelled = false;
+    void stockfishClient
+      .analyzePosition({
+        fen: gameRef.current.fen(),
+        depth: 8,
+        movetime: 90,
+        skillLevel: 20,
+        multipv: 1
+      })
+      .then((result) => {
+        if (cancelled) {
+          return;
+        }
+        setLiveEvalCp(result.scoreCp);
+      })
+      .catch(() => {
+        // Non-blocking on UI.
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [analysisPly, authUser, botThinking, fen, isReplaying, isReviewMode]);
+
   useEffect(() => {
     const game = gameRef.current;
-    if (isReplaying || game.isGameOver() || game.turn() !== "b") {
+    if (!authUser || analysisPly || isReplaying || game.isGameOver() || game.turn() !== "b" || isReviewMode) {
       return;
     }
 
@@ -391,6 +666,7 @@ export function ChessApp() {
       try {
         const startedAt = performance.now();
         setBotThinking(true);
+
         if (ENGINE_DEBUG) {
           console.info("[BOT] start", {
             turnId: currentTurnId,
@@ -427,6 +703,7 @@ export function ChessApp() {
           fallback?.promotion && ["q", "r", "b", "n"].includes(fallback.promotion)
             ? (fallback.promotion as "q" | "r" | "b" | "n")
             : undefined;
+
         const bestMove = best?.bestMove ?? "";
 
         if (!best) {
@@ -464,14 +741,9 @@ export function ChessApp() {
           fallback?.promotion && ["q", "r", "b", "n"].includes(fallback.promotion)
             ? (fallback.promotion as "q" | "r" | "b" | "n")
             : undefined;
+
         if (fallback && gameRef.current.turn() === "b") {
           makeMove({ from: fallback.from, to: fallback.to, promotion: fallbackPromotion }, true);
-          if (ENGINE_DEBUG) {
-            console.warn("[BOT] error fallback", {
-              turnId: currentTurnId,
-              error: err instanceof Error ? err.message : "unknown"
-            });
-          }
         } else {
           setError(err instanceof Error ? err.message : "Erreur IA.");
         }
@@ -487,7 +759,7 @@ export function ChessApp() {
     return () => {
       cancelled = true;
     };
-  }, [botElo, fen, isReplaying, makeMove]);
+  }, [analysisPly, authUser, botElo, fen, isReplaying, isReviewMode, makeMove]);
 
   const handlePromotion = useCallback(
     (piece: "q" | "r" | "b" | "n") => {
@@ -500,42 +772,43 @@ export function ChessApp() {
     [makeMove, promotion]
   );
 
-  const handleUndo = useCallback(() => {
-    if (botThinking || isReplaying) {
-      return;
-    }
-
-    const game = gameRef.current;
-    if (game.history().length === 0) {
-      return;
-    }
-
-    game.undo();
-    if (game.turn() === "b" && game.history().length > 0) {
-      game.undo();
-    }
-
-    finalizedRef.current = false;
-    setAnalysis([]);
-    setAnalysisProgress(null);
-    refreshState();
-  }, [botThinking, isReplaying, refreshState]);
-
   const handleNewGame = useCallback(() => {
     gameRef.current = new Chess();
     finalizedRef.current = false;
     setAnalysis([]);
     setAnalysisProgress(null);
+    setAnalysisPly(null);
     setPromotion(null);
     setSelectedSquare(null);
-    setPossibleSquares([]);
+    setTargetHints([]);
     setIsReplaying(false);
+    setShowInsights(false);
+    setShowEndFx(false);
+    setGameResult(null);
+    setReviewGame(null);
+    setReviewPly(0);
+    setActiveSection("play");
     playSound("start");
     refreshState();
   }, [refreshState]);
 
   const handleReplay = useCallback(async () => {
-    if (!lastReplayMoves.length || botThinking) {
+    if (botThinking) {
+      return;
+    }
+
+    if (reviewGame) {
+      setIsReplaying(true);
+      setReviewPly(0);
+      for (let i = 1; i <= reviewGame.moves.length; i += 1) {
+        setReviewPly(i);
+        await delay(220);
+      }
+      setIsReplaying(false);
+      return;
+    }
+
+    if (!lastReplayMoves.length) {
       return;
     }
 
@@ -544,17 +817,16 @@ export function ChessApp() {
     refreshState();
 
     for (let i = 0; i < lastReplayMoves.length; i += 1) {
-      const uci = lastReplayMoves[i];
-      const from = uci.slice(0, 2) as Square;
-      const to = uci.slice(2, 4) as Square;
-      const promotionPiece = (uci[4] as "q" | "r" | "b" | "n" | undefined) ?? undefined;
-      gameRef.current.move({ from, to, promotion: promotionPiece });
+      const parsed = parseUci(lastReplayMoves[i]);
+      if (parsed) {
+        gameRef.current.move(parsed);
+      }
       refreshState();
-      await new Promise((resolve) => setTimeout(resolve, 280));
+      await delay(230);
     }
 
     setIsReplaying(false);
-  }, [botThinking, lastReplayMoves, refreshState]);
+  }, [botThinking, lastReplayMoves, refreshState, reviewGame]);
 
   const handleSetInitialElo = useCallback(async () => {
     const proposed = window.prompt("Definir votre ELO initial", String(profile?.currentElo ?? 1200));
@@ -580,260 +852,510 @@ export function ChessApp() {
     }
   }, [profile?.currentElo]);
 
-  /**
-   * Browser fullscreen with fixed-layout fallback.
-   */
-  const toggleFullscreenMode = useCallback(async () => {
-    const target = playAreaRef.current;
-    if (!target) {
+  const handleOpenAnalysis = useCallback(() => {
+    if (!analysisSource.length && !analysisProgress) {
+      setError("Analyse complete disponible apres la fin de partie.");
       return;
     }
+    setShowInsights(true);
+    setInsightsView("full");
+  }, [analysisProgress, analysisSource.length]);
 
-    if (document.fullscreenElement) {
-      await document.exitFullscreen();
-      setIsFallbackFullscreen(false);
-      return;
-    }
-
-    if (document.fullscreenEnabled && typeof target.requestFullscreen === "function") {
-      try {
-        await target.requestFullscreen();
-        return;
-      } catch {
-        // Fallback mode below if browser blocks native fullscreen.
-      }
-    }
-
-    setIsFallbackFullscreen((value) => !value);
+  const handleOpenReviewGame = useCallback((game: StoredGame) => {
+    setReviewGame(game);
+    setReviewPly(game.moves.length);
+    setAnalysisPly(null);
+    setActiveSection("analysis");
+    setError(null);
   }, []);
+
+  const handleCloseReview = useCallback(() => {
+    setReviewGame(null);
+    setReviewPly(0);
+    setAnalysisPly(null);
+    setActiveSection("play");
+  }, []);
+
+  const handleReviewPrevious = useCallback(() => {
+    if (reviewGame) {
+      setReviewPly((value) => Math.max(0, value - 1));
+      return;
+    }
+
+    if (analysisPly) {
+      setAnalysisPly((value) => (value ? Math.max(1, value - 1) : value));
+    }
+  }, [analysisPly, reviewGame]);
+
+  const handleReviewNext = useCallback(() => {
+    if (reviewGame) {
+      setReviewPly((value) => Math.min(reviewGame.moves.length, value + 1));
+      return;
+    }
+
+    if (analysisPly) {
+      setAnalysisPly((value) => (value ? Math.min(analysisSource.length, value + 1) : value));
+    }
+  }, [analysisPly, analysisSource.length, reviewGame]);
+
+  const handleResetHistory = useCallback(async () => {
+    setIsResettingHistory(true);
+    try {
+      await fetchJson<{ ok: true; deleted: number }>("/api/games", { method: "DELETE" });
+      setHistory([]);
+      setReviewGame(null);
+      setReviewPly(0);
+      setAnalysisPly(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Impossible de reinitialiser l'historique.");
+    } finally {
+      setIsResettingHistory(false);
+    }
+  }, []);
+
+  const handleAuthSubmit = useCallback(async () => {
+    try {
+      const endpoint = authMode === "register" ? "/api/auth/register" : "/api/auth/login";
+      const payload =
+        authMode === "register"
+          ? {
+              username: authForm.username,
+              email: authForm.email,
+              password: authForm.password
+            }
+          : {
+              email: authForm.email,
+              password: authForm.password
+            };
+
+      const response = await fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+
+      const body = (await response.json()) as { message?: string; user?: AuthUser };
+      if (!response.ok || !body.user) {
+        throw new Error(body.message ?? "Erreur d'authentification.");
+      }
+
+      setAuthUser(body.user);
+      setAuthForm({ username: "", email: "", password: "" });
+      await reloadPlayerData();
+      setError(null);
+      setActiveSection("play");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Impossible de s'authentifier.");
+    }
+  }, [authForm.email, authForm.password, authForm.username, authMode, reloadPlayerData]);
+
+  const handleLogout = useCallback(async () => {
+    try {
+      await fetchJson<{ ok: true }>("/api/auth/logout", { method: "POST" });
+      setAuthUser(null);
+      setProfile(null);
+      setHistory([]);
+      handleNewGame();
+      setActiveSection("settings");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Impossible de se deconnecter.");
+    }
+  }, [handleNewGame]);
 
   const squareStyles = useMemo(() => {
     const styles: Record<string, CSSProperties> = {};
 
-    if (selectedSquare) {
-      styles[selectedSquare] = { background: "rgba(16, 185, 129, 0.32)" };
+    if (isReviewMode) {
+      const uci = reviewGame?.moves[reviewPly - 1];
+      const parsed = uci ? parseUci(uci) : null;
+      if (parsed) {
+        styles[parsed.from] = { background: "rgba(245, 158, 11, 0.30)" };
+        styles[parsed.to] = { background: "rgba(245, 158, 11, 0.30)" };
+      }
+      return styles;
     }
 
-    possibleSquares.forEach((square) => {
-      styles[square] = {
-        background: "radial-gradient(circle, rgba(14,165,233,0.50) 27%, rgba(14,165,233,0) 30%)"
-      };
+    if (analysisPly && analysisSource[analysisPly - 1]) {
+      const row = analysisSource[analysisPly - 1];
+      const move = parseUci(row.moveUci);
+      if (move) {
+        styles[move.from] = { background: "rgba(56, 189, 248, 0.28)" };
+        styles[move.to] = { background: "rgba(56, 189, 248, 0.28)" };
+      }
+      return styles;
+    }
+
+    if (selectedSquare) {
+      styles[selectedSquare] = { background: "rgba(34,197,94,0.24)" };
+    }
+
+    targetHints.forEach((hint) => {
+      if (hint.capture) {
+        styles[hint.to] = {
+          background:
+            "radial-gradient(circle at center, rgba(0,0,0,0.75) 0% 21%, rgba(239,68,68,0.62) 22% 35%, rgba(239,68,68,0) 36%)"
+        };
+      } else {
+        styles[hint.to] = {
+          background: "radial-gradient(circle at center, rgba(8,8,8,0.75) 0% 13%, rgba(8,8,8,0) 14%)"
+        };
+      }
     });
 
     const lastMove = moves[moves.length - 1];
-    if (lastMove) {
-      styles[lastMove.from] = { background: "rgba(245, 158, 11, 0.35)" };
-      styles[lastMove.to] = { background: "rgba(245, 158, 11, 0.35)" };
+    if (lastMove && !targetHints.length) {
+      styles[lastMove.from] = { background: "rgba(245, 158, 11, 0.30)" };
+      styles[lastMove.to] = { background: "rgba(245, 158, 11, 0.30)" };
     }
 
     return styles;
-  }, [moves, possibleSquares, selectedSquare]);
+  }, [analysisPly, analysisSource, isReviewMode, moves, reviewGame, reviewPly, selectedSquare, targetHints]);
+
+  const totalGames = history.length;
+  const wins = history.filter((game) => game.result === "win").length;
+  const losses = history.filter((game) => game.result === "loss").length;
+  const draws = history.filter((game) => game.result === "draw").length;
+
+  const selectedTimelinePly = isReviewMode ? Math.max(reviewPly, 1) : Math.max(analysisPly ?? moves.length, 1);
+
+  const showAnalysisSide = isFocusMode || activeSection === "analysis" || activeSection === "play";
+
+  if (authLoading) {
+    return (
+      <main className="premium-layout premium-layout-loading">
+        <section className="center-column panel">
+          <div className="auth-card">
+            <h2>Chargement</h2>
+            <p>Connexion en cours...</p>
+          </div>
+        </section>
+      </main>
+    );
+  }
 
   return (
-    <main className="app-shell mx-auto flex min-h-screen w-full max-w-[1720px] flex-col px-3 py-4 md:px-6 lg:py-6">
-      {!isFullscreenMode && (
-        <header className="topbar mb-4 grid gap-3 md:grid-cols-[1fr_auto] md:items-center">
-          <div>
-            <h1 className="topbar-title text-2xl font-bold tracking-tight md:text-3xl">Echec Pro Arena</h1>
-            <p className="topbar-sub text-sm">Mode entrainement premium avec Stockfish, analyse et progression ELO.</p>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="status-pill capsule">ELO joueur: {profile?.currentElo ?? "..."}</span>
-            <button type="button" className="ghost-btn rounded-xl px-3 py-2 text-sm" onClick={handleSetInitialElo}>
-              Definir ELO initial
-            </button>
-            <button type="button" className="ghost-btn rounded-xl px-3 py-2 text-sm" onClick={() => setIsSoundOn((value) => !value)}>
-              {isSoundOn ? "Son: ON" : "Son: OFF"}
-            </button>
-            <button type="button" className="ghost-btn rounded-xl px-3 py-2 text-sm" onClick={() => setIsDark((value) => !value)}>
-              {isDark ? "Mode clair" : "Mode sombre"}
-            </button>
-          </div>
-        </header>
+    <main
+      className={clsx(
+        "premium-layout",
+        isFocusMode && "premium-layout-focus",
+        isSidebarCollapsed && "premium-layout-sidebar-collapsed"
+      )}
+    >
+      {!isFocusMode && (
+        <LeftSidebar
+          active={activeSection}
+          collapsed={isSidebarCollapsed}
+          onSelect={setActiveSection}
+          onToggleCollapse={() => setIsSidebarCollapsed((value) => !value)}
+        />
       )}
 
-      <section className={clsx("grid flex-1 gap-4", isFullscreenMode ? "grid-cols-1" : "grid-cols-1 2xl:grid-cols-[minmax(320px,790px)_minmax(300px,360px)_minmax(300px,390px)]")}>
-        <div
-          ref={playAreaRef}
-          className={clsx(
-            "panel play-panel relative overflow-hidden p-3 md:p-4",
-            isFallbackFullscreen && "fixed inset-0 z-50 m-0 rounded-none border-0"
-          )}
-        >
-          <div className="absolute -left-16 -top-16 h-48 w-48 rounded-full bg-sky-500/20 blur-3xl" />
-          <div className="absolute -bottom-16 -right-12 h-48 w-48 rounded-full bg-emerald-500/15 blur-3xl" />
-
-          <div className="relative mb-3 flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="status-pill">{status}</div>
-              <div className="status-pill">{opening ?? "Ouverture inconnue"}</div>
+      <section className={clsx("center-column panel", isFocusMode && "center-column-focus")}>
+        {!isFocusMode && (
+          <header className="center-header">
+            <div className="header-title-wrap">
+              <h2 className="center-title">Echec Pro Arena</h2>
+              <p className="center-subtitle">{status}</p>
             </div>
+
+            <div className="header-actions">
+              {authUser && <span className="status-pill">{authUser.username}</span>}
+              {(isReviewMode || analysisPly) && (
+                <button type="button" className="ghost-btn icon-btn" onClick={handleReviewPrevious} aria-label="Coup precedent">
+                  &larr;
+                </button>
+              )}
+            </div>
+          </header>
+        )}
+
+        {!authUser ? (
+          <div className="auth-card">
+            <h2>{authMode === "login" ? "Connexion" : "Creation de compte"}</h2>
+            <p>Connectez-vous pour sauvegarder parties, ELO et analyses.</p>
+            {authMode === "register" && (
+              <input
+                className="auth-input"
+                placeholder="Pseudo"
+                value={authForm.username}
+                onChange={(event) => setAuthForm((state) => ({ ...state, username: event.target.value }))}
+              />
+            )}
+            <input
+              className="auth-input"
+              placeholder="Email"
+              value={authForm.email}
+              onChange={(event) => setAuthForm((state) => ({ ...state, email: event.target.value }))}
+            />
+            <input
+              className="auth-input"
+              placeholder="Mot de passe"
+              type="password"
+              value={authForm.password}
+              onChange={(event) => setAuthForm((state) => ({ ...state, password: event.target.value }))}
+            />
+            <div className="auth-actions">
+              <button type="button" className="action-btn rounded-xl px-3 py-2 text-sm font-semibold text-white" onClick={handleAuthSubmit}>
+                {authMode === "login" ? "Se connecter" : "Creer le compte"}
+              </button>
+              <button
+                type="button"
+                className="ghost-btn rounded-xl px-3 py-2 text-sm"
+                onClick={() => setAuthMode((mode) => (mode === "login" ? "register" : "login"))}
+              >
+                {authMode === "login" ? "Creer un compte" : "J'ai deja un compte"}
+              </button>
+            </div>
+          </div>
+        ) : (
+          <>
             <button
               type="button"
-              className="ghost-btn rounded-xl px-3 py-2 text-sm"
-              onClick={toggleFullscreenMode}
+              className="ghost-btn fullscreen-floating-btn"
+              onClick={() => setIsFocusMode((value) => !value)}
+              aria-label={isFocusMode ? "Quitter le plein ecran" : "Passer en plein ecran"}
             >
-              {isFullscreenMode ? "Quitter plein ecran" : "Plein ecran"}
+              <svg viewBox="0 0 24 24" className="menu-icon-svg" aria-hidden>
+                <path fill="currentColor" d="M7 14H5v5h5v-2H7v-3zm12 3h-3v2h5v-5h-2v3zM7 7h3V5H5v5h2V7zm12 3h2V5h-5v2h3v3z" />
+              </svg>
             </button>
-          </div>
 
-          {!isFullscreenMode && (
-            <div className="stat-grid mb-3 grid grid-cols-3 gap-2 text-xs">
-              <div className="stat-card">
-                <div className="text-[color:var(--text-soft)]">Coups joues</div>
-                <div className="text-base font-semibold">{moves.length}</div>
+            <div className="board-zone">
+              {!isFocusMode && <CapturedPieces title="Captures blanches" pieces={capturedState.byWhite} score={capturedState.whiteAdvantage} capturedColor="b" />}
+
+              <div className="board-stage" ref={boardStageRef}>
+                <div className="board-shell">
+                  <Chessboard
+                    id="main-board"
+                    position={displayFen}
+                    boardWidth={boardSize}
+                    onPieceDrop={handlePlayerDrop}
+                    onSquareClick={isReviewMode || Boolean(analysisPly) ? undefined : handleSquareSelection}
+                    boardOrientation="white"
+                    customSquareStyles={squareStyles}
+                    animationDuration={210}
+                    arePiecesDraggable={!isReviewMode && !analysisPly && !botThinking && !gameRef.current.isGameOver() && !isReplaying}
+                  />
+                </div>
+                <AdvantageBar evalCp={displayEvalCp} />
               </div>
-              <div className="stat-card">
-                <div className="text-[color:var(--text-soft)]">Bot</div>
-                <div className="text-base font-semibold">{botThinking ? "En calcul" : "Pret"}</div>
-              </div>
-              <div className="stat-card">
-                <div className="text-[color:var(--text-soft)]">ELO bot</div>
-                <div className="text-base font-semibold">{botElo}</div>
-              </div>
+
+              {!isFocusMode && <CapturedPieces title="Captures noires" pieces={capturedState.byBlack} score={capturedState.blackAdvantage} capturedColor="w" />}
             </div>
-          )}
 
-          <div className="relative mx-auto w-full max-w-[760px] rounded-2xl border border-white/10 bg-black/10 p-2 backdrop-blur-sm">
-            <Chessboard
-              id="main-board"
-              position={fen}
-              onPieceDrop={handlePlayerDrop}
-              onSquareClick={handleSquareSelection}
-              boardOrientation="white"
-              customSquareStyles={squareStyles}
-              animationDuration={220}
-              arePiecesDraggable={!botThinking && !gameRef.current.isGameOver() && !isReplaying}
-            />
-          </div>
+            {!isFocusMode && (
+              <footer className="center-footer">
+                <div className="footer-pills">
+                  <span className="status-pill">{opening ?? "Ouverture inconnue"}</span>
+                  <span className="status-pill">Bot: {botThinking ? "En calcul" : "Pret"}</span>
+                  <span className="status-pill">ELO bot: {botElo}</span>
+                </div>
 
-          <div className="relative mt-4 grid grid-cols-2 gap-2 md:grid-cols-5">
-            <button type="button" onClick={handleReplay} className="action-btn rounded-xl px-3 py-2 text-sm font-semibold text-white">
-              Rejouer
-            </button>
-            <button type="button" onClick={handleUndo} className="ghost-btn rounded-xl px-3 py-2 text-sm">
-              Undo
-            </button>
-            <button type="button" onClick={handleNewGame} className="ghost-btn rounded-xl px-3 py-2 text-sm">
-              Nouvelle partie
-            </button>
-            <label className="col-span-2 rounded-xl border border-[color:var(--border)] bg-[color:var(--bg-panel)]/70 px-3 py-2 text-sm">
-              ELO bot: {botElo}
-              <input
-                type="range"
-                min={600}
-                max={2800}
-                step={50}
-                value={botElo}
-                onChange={(event) => setBotElo(Number(event.target.value))}
-                className="mt-1 w-full accent-sky-500"
-              />
-            </label>
-          </div>
+                <div className="footer-actions">
+                  <button type="button" onClick={handleReplay} className="action-btn rounded-xl px-3 py-2 text-sm font-semibold text-white">
+                    Rejouer
+                  </button>
+                  {isReviewMode || analysisPly ? (
+                    <>
+                      <button type="button" onClick={handleReviewPrevious} className="ghost-btn rounded-xl px-3 py-2 text-sm">
+                        Coup precedent
+                      </button>
+                      <button type="button" onClick={handleReviewNext} className="ghost-btn rounded-xl px-3 py-2 text-sm">
+                        Coup suivant
+                      </button>
+                      <button type="button" onClick={handleCloseReview} className="ghost-btn rounded-xl px-3 py-2 text-sm">
+                        Quitter review
+                      </button>
+                    </>
+                  ) : (
+                    <label className="slider-box rounded-xl border border-[color:var(--border)] px-3 py-2 text-sm">
+                      ELO bot: {botElo}
+                      <input
+                        type="range"
+                        min={600}
+                        max={2800}
+                        step={50}
+                        value={botElo}
+                        onChange={(event) => setBotElo(Number(event.target.value))}
+                        className="mt-1 w-full accent-sky-500"
+                      />
+                    </label>
+                  )}
+                </div>
+              </footer>
+            )}
+          </>
+        )}
 
-          {error && (
-            <div className="mt-3 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-200">
-              {error}
-            </div>
+        {error && <div className="error-banner">{error}</div>}
+      </section>
+
+      <aside className={clsx("right-column panel", isFocusMode && "right-column-focus")}>
+        <div className="right-header">
+          <h3>{isFocusMode ? "Analyse" : activeSection === "play" ? "Historique" : activeSection === "analysis" ? "Analyse" : activeSection === "games" ? "Parties" : activeSection === "settings" ? "Parametres" : "Statistiques"}</h3>
+          {analysisProgress && (
+            <span className="right-progress">
+              Analyse: {analysisProgress.done}/{analysisProgress.total}
+            </span>
           )}
         </div>
 
-        {!isFullscreenMode && (
-          <aside className="panel side-panel flex flex-col p-3 md:p-4">
-            <h2 className="side-section-title text-lg font-semibold">Historique des coups</h2>
-            <p className="mb-2 text-xs text-[color:var(--text-soft)]">Dernier coup surligne sur l&apos;echiquier.</p>
-            <div className="scroll-surface max-h-[330px] overflow-y-auto rounded-xl border border-[color:var(--border)] p-2">
-              <div className="grid grid-cols-[36px_1fr_1fr] gap-1 text-sm">
-                {Array.from({ length: Math.ceil(moves.length / 2) }).map((_, index) => {
-                  const whiteMove = moves[index * 2];
-                  const blackMove = moves[index * 2 + 1];
-                  return (
-                    <div key={`move-${index}`} className="contents">
-                      <div className="text-[color:var(--text-soft)]">{index + 1}.</div>
-                      <div className="rounded px-1 py-0.5">{whiteMove?.san ?? "-"}</div>
-                      <div className="rounded px-1 py-0.5">{blackMove?.san ?? "-"}</div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
+        {showAnalysisSide && (
+          <>
+            <EvaluationChart analysis={analysisSource} />
+            <ReviewTimeline
+              analysis={analysisSource}
+              selectedPly={selectedTimelinePly}
+              onSelectPly={(ply) => {
+                if (reviewGame) {
+                  setReviewPly(ply);
+                  return;
+                }
+                if (analysisSource[ply - 1]) {
+                  setAnalysisPly(ply);
+                  setActiveSection("analysis");
+                }
+              }}
+            />
+          </>
+        )}
 
-            <h3 className="mt-4 text-sm font-semibold uppercase tracking-wide text-[color:var(--text-soft)]">Parties recentes</h3>
-            <div className="mt-2 max-h-[280px] space-y-2 overflow-y-auto">
+        {!isFocusMode && (activeSection === "games" || activeSection === "play") && (
+          <div className="history-card">
+            <div className="history-head">
+              <h4>Parties recentes</h4>
+              <button type="button" className="ghost-btn rounded-xl px-2 py-1 text-xs" onClick={handleResetHistory} disabled={isResettingHistory}>
+                {isResettingHistory ? "Reset..." : "Reset"}
+              </button>
+            </div>
+            <div className="history-list">
               {history.map((entry) => (
-                <div key={entry.id} className="rounded-xl border border-[color:var(--border)] bg-[color:var(--bg-panel)]/80 p-2 text-xs shadow-[0_8px_18px_-12px_rgba(2,132,199,0.45)]">
-                  <div className="flex items-center justify-between">
+                <button key={entry.id} type="button" className="history-item" onClick={() => handleOpenReviewGame(entry)}>
+                  <div className="history-item-head">
                     <span
                       className={clsx(
-                        "font-semibold",
-                        entry.result === "win" && "text-emerald-500",
-                        entry.result === "loss" && "text-rose-500",
-                        entry.result === "draw" && "text-amber-500"
+                        "history-result",
+                        entry.result === "win" && "history-result-win",
+                        entry.result === "loss" && "history-result-loss",
+                        entry.result === "draw" && "history-result-draw"
                       )}
                     >
                       {entry.result === "win" ? "Victoire" : entry.result === "loss" ? "Defaite" : "Nul"}
                     </span>
                     <span>vs bot {entry.botElo}</span>
                   </div>
-                  <div className="text-[color:var(--text-soft)]">{entry.opening || "Ouverture non reconnue"}</div>
-                  <div className="text-[color:var(--text-soft)]">
-                    {new Date(entry.createdAt).toLocaleString("fr-FR")} | ELO {entry.eloBefore} -&gt; {entry.eloAfter}
-                  </div>
-                </div>
+                  <div className="history-meta">{entry.opening || "Ouverture non reconnue"}</div>
+                  <div className="history-meta">{new Date(entry.createdAt).toLocaleString("fr-FR")}</div>
+                </button>
               ))}
+              {!history.length && <div className="history-empty">Aucune partie pour le moment.</div>}
             </div>
-          </aside>
+          </div>
         )}
 
-        {!isFullscreenMode && (
-          <aside className="panel side-panel flex flex-col gap-3 p-3 md:p-4">
-            <h2 className="side-section-title text-lg font-semibold">Analyse post-partie</h2>
-            {analysisProgress && (
-              <div className="rounded-xl border border-[color:var(--border)] bg-[color:var(--bg-panel)]/60 px-3 py-2 text-sm text-[color:var(--text-soft)]">
-                Analyse en cours: {analysisProgress.done}/{analysisProgress.total}
+        {!isFocusMode && (activeSection === "stats" || activeSection === "play") && (
+          <div className="stats-card">
+            <h4>Statistiques</h4>
+            <div className="stats-grid">
+              <div className="stat-card">
+                <span>Total</span>
+                <strong>{totalGames}</strong>
               </div>
-            )}
+              <div className="stat-card">
+                <span>Victoires</span>
+                <strong>{wins}</strong>
+              </div>
+              <div className="stat-card">
+                <span>Defaites</span>
+                <strong>{losses}</strong>
+              </div>
+              <div className="stat-card">
+                <span>Nuls</span>
+                <strong>{draws}</strong>
+              </div>
+            </div>
+          </div>
+        )}
 
-            <EvaluationChart analysis={analysis} />
+        {!isFocusMode && activeSection === "settings" && (
+          <>
+            <div className="settings-card">
+              <h4>Parametres de jeu</h4>
+              <div className="settings-grid">
+                <div className="settings-row">ELO joueur: {profile?.currentElo ?? "..."}</div>
+                <button type="button" className="ghost-btn rounded-xl px-3 py-2 text-sm" onClick={handleSetInitialElo}>
+                  Definir ELO
+                </button>
+                <button type="button" className="ghost-btn rounded-xl px-3 py-2 text-sm" onClick={handleNewGame}>
+                  Restart
+                </button>
+                <button type="button" className="ghost-btn rounded-xl px-3 py-2 text-sm" onClick={handleOpenAnalysis}>
+                  Analyse
+                </button>
+                <button type="button" className="ghost-btn rounded-xl px-3 py-2 text-sm" onClick={() => setIsSoundOn((value) => !value)}>
+                  {isSoundOn ? "Son: ON" : "Son: OFF"}
+                </button>
+                <button type="button" className="ghost-btn rounded-xl px-3 py-2 text-sm" onClick={() => setIsDark((value) => !value)}>
+                  {isDark ? "Mode clair" : "Mode sombre"}
+                </button>
+              </div>
+            </div>
 
-            <div className="rounded-xl border border-[color:var(--border)] bg-[color:var(--bg-panel)]/65 p-2 text-sm">
-              <div className="mb-2 font-semibold">Repartition des coups</div>
-              {Object.keys(analysisSummary).length === 0 ? (
-                <div className="text-[color:var(--text-soft)]">Aucune donnee d&apos;analyse pour le moment.</div>
+            <div className="settings-card">
+              <h4>Compte</h4>
+              {authUser ? (
+                <div className="settings-grid">
+                  <div className="settings-row">Pseudo: {authUser.username}</div>
+                  <div className="settings-row">Email: {authUser.email}</div>
+                  <button type="button" className="ghost-btn rounded-xl px-3 py-2 text-sm" onClick={handleLogout}>
+                    Deconnexion
+                  </button>
+                </div>
               ) : (
-                Object.entries(analysisSummary).map(([label, value]) => (
-                  <div key={label} className="flex items-center justify-between">
-                    <span>{label}</span>
-                    <span>{value}</span>
-                  </div>
-                ))
+                <div className="settings-grid">
+                  <div className="settings-row">Connectez-vous via le formulaire central.</div>
+                </div>
               )}
             </div>
-
-            <div className="scroll-surface max-h-[320px] space-y-2 overflow-y-auto">
-              {analysis.map((row) => (
-                <div key={`analysis-${row.ply}`} className="rounded-xl border border-[color:var(--border)] bg-[color:var(--bg-panel)]/80 p-2 text-xs shadow-[0_8px_18px_-12px_rgba(14,165,233,0.45)]">
-                  <div className="flex items-center justify-between">
-                    <span className="font-semibold">
-                      {row.ply}. {row.moveSan}
-                    </span>
-                    <span className={clsx("font-semibold", `quality-${row.quality}`)}>{qualityLabel(row.quality)}</span>
-                  </div>
-                  <div className="text-[color:var(--text-soft)]">Delta {Math.round(row.delta)} cp | Best: {row.bestMoveUci || "n/a"}</div>
-                  <div className="text-[color:var(--text-soft)]">{row.suggestion}</div>
-                </div>
-              ))}
-            </div>
-          </aside>
+          </>
         )}
-      </section>
 
-      <PromotionDialog
-        open={Boolean(promotion)}
-        color={promotion?.color ?? "w"}
-        onSelect={handlePromotion}
-        onClose={() => setPromotion(null)}
+        {!isFocusMode && (
+          <div className="move-table">
+            <h4>Coups</h4>
+            <div className="move-grid">
+              {Array.from({ length: Math.ceil(displaySanMoves.length / 2) }).map((_, index) => {
+                const whiteMove = displaySanMoves[index * 2];
+                const blackMove = displaySanMoves[index * 2 + 1];
+                return (
+                  <div key={`move-row-${index}`} className="move-row">
+                    <span className="move-num">{index + 1}.</span>
+                    <span>{whiteMove ?? "-"}</span>
+                    <span>{blackMove ?? "-"}</span>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </aside>
+
+      <GameEndEffects visible={showEndFx} result={gameResult} />
+
+      <PostGameInsightsModal
+        open={showInsights}
+        result={gameResult}
+        analysis={analysisSource}
+        analysisProgress={analysisProgress}
+        summary={analysisSummary}
+        view={insightsView}
+        onViewChange={setInsightsView}
+        onClose={() => setShowInsights(false)}
+        onReplay={handleReplay}
+        onNewGame={handleNewGame}
       />
+
+      <PromotionDialog open={Boolean(promotion)} color={promotion?.color ?? "w"} onSelect={handlePromotion} onClose={() => setPromotion(null)} />
     </main>
   );
 }

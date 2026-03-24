@@ -1,4 +1,5 @@
-﻿import { NextRequest, NextResponse } from "next/server";
+import { NextRequest, NextResponse } from "next/server";
+import { getSessionUser } from "@/lib/auth";
 import { db, ensureSchema } from "@/lib/db";
 import { applyEloResult } from "@/lib/elo";
 import { GameResult, MoveAnalysis } from "@/lib/types";
@@ -15,48 +16,61 @@ interface SaveGamePayload {
   analysis: MoveAnalysis[];
 }
 
-// Ensure profile row exists before inserting game rows.
-function getOrCreateProfile() {
+// Ensure each authenticated user owns a persistent profile row before saving games.
+function getOrCreateProfile(userId: number) {
   ensureSchema();
 
   const existing = db
-    .prepare("SELECT id, initialElo, currentElo FROM profile WHERE id = 1")
-    .get() as { id: number; initialElo: number; currentElo: number } | undefined;
+    .prepare("SELECT id, initialElo, currentElo FROM user_profiles WHERE userId = @userId")
+    .get({ userId }) as { id: number; initialElo: number; currentElo: number } | undefined;
 
   if (existing) {
     return existing;
   }
 
   const now = new Date().toISOString();
-  db.prepare(
+  const insert = db
+    .prepare(
+      `
+      INSERT INTO user_profiles (userId, initialElo, currentElo, createdAt, updatedAt)
+      VALUES (@userId, @initialElo, @currentElo, @createdAt, @updatedAt)
     `
-      INSERT INTO profile (id, initialElo, currentElo, createdAt, updatedAt)
-      VALUES (1, @initialElo, @currentElo, @createdAt, @updatedAt)
-    `
-  ).run({
-    initialElo: 1200,
-    currentElo: 1200,
-    createdAt: now,
-    updatedAt: now
-  });
+    )
+    .run({
+      userId,
+      initialElo: 1200,
+      currentElo: 1200,
+      createdAt: now,
+      updatedAt: now
+    });
 
-  return { id: 1, initialElo: 1200, currentElo: 1200 };
+  return {
+    id: Number(insert.lastInsertRowid),
+    initialElo: 1200,
+    currentElo: 1200
+  };
 }
 
-export async function GET() {
+export async function GET(request: NextRequest) {
   try {
+    const user = getSessionUser(request);
+    if (!user) {
+      return NextResponse.json({ message: "Non authentifie." }, { status: 401 });
+    }
+
     ensureSchema();
 
     const games = db
       .prepare(
         `
           SELECT id, createdAt, result, playerColor, botElo, opening, pgn, moves, analysis, eloBefore, eloAfter
-          FROM games
+          FROM user_games
+          WHERE userId = @userId
           ORDER BY datetime(createdAt) DESC
-          LIMIT 20
+          LIMIT 40
         `
       )
-      .all() as Array<{
+      .all({ userId: user.id }) as Array<{
       id: number;
       createdAt: string;
       result: GameResult;
@@ -90,6 +104,11 @@ export async function GET() {
 
 export async function POST(request: NextRequest) {
   try {
+    const user = getSessionUser(request);
+    if (!user) {
+      return NextResponse.json({ message: "Non authentifie." }, { status: 401 });
+    }
+
     ensureSchema();
 
     const body = (await request.json()) as SaveGamePayload;
@@ -97,21 +116,22 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ message: "Payload invalide." }, { status: 400 });
     }
 
-    const profile = getOrCreateProfile();
+    const profile = getOrCreateProfile(user.id);
     const eloBefore = profile.currentElo;
     const eloAfter = applyEloResult(eloBefore, body.result);
     const now = new Date().toISOString();
 
     const insert = db.prepare(
       `
-        INSERT INTO games (
-          createdAt, result, playerColor, botElo, opening, pgn, moves, analysis, eloBefore, eloAfter, profileId
+        INSERT INTO user_games (
+          userId, createdAt, result, playerColor, botElo, opening, pgn, moves, analysis, eloBefore, eloAfter
         )
-        VALUES (@createdAt, @result, @playerColor, @botElo, @opening, @pgn, @moves, @analysis, @eloBefore, @eloAfter, @profileId)
+        VALUES (@userId, @createdAt, @result, @playerColor, @botElo, @opening, @pgn, @moves, @analysis, @eloBefore, @eloAfter)
       `
     );
 
     const insertResult = insert.run({
+      userId: user.id,
       createdAt: now,
       result: body.result,
       playerColor: body.playerColor ?? "white",
@@ -121,11 +141,11 @@ export async function POST(request: NextRequest) {
       moves: JSON.stringify(body.moves ?? []),
       analysis: JSON.stringify(body.analysis ?? []),
       eloBefore,
-      eloAfter,
-      profileId: profile.id
+      eloAfter
     });
 
-    db.prepare("UPDATE profile SET currentElo = @currentElo, updatedAt = @updatedAt WHERE id = 1").run({
+    db.prepare("UPDATE user_profiles SET currentElo = @currentElo, updatedAt = @updatedAt WHERE userId = @userId").run({
+      userId: user.id,
       currentElo: eloAfter,
       updatedAt: now
     });
@@ -134,11 +154,11 @@ export async function POST(request: NextRequest) {
       .prepare(
         `
           SELECT id, createdAt, result, playerColor, botElo, opening, pgn, moves, analysis, eloBefore, eloAfter
-          FROM games
-          WHERE id = @id
+          FROM user_games
+          WHERE id = @id AND userId = @userId
         `
       )
-      .get({ id: insertResult.lastInsertRowid }) as {
+      .get({ id: insertResult.lastInsertRowid, userId: user.id }) as {
       id: number;
       createdAt: string;
       result: GameResult;
@@ -153,8 +173,8 @@ export async function POST(request: NextRequest) {
     };
 
     const updatedProfile = db
-      .prepare("SELECT id, initialElo, currentElo FROM profile WHERE id = 1")
-      .get() as {
+      .prepare("SELECT id, initialElo, currentElo FROM user_profiles WHERE userId = @userId")
+      .get({ userId: user.id }) as {
       id: number;
       initialElo: number;
       currentElo: number;
@@ -172,6 +192,28 @@ export async function POST(request: NextRequest) {
     return NextResponse.json(
       {
         message: "Impossible de sauvegarder la partie.",
+        error: error instanceof Error ? error.message : "Unknown error"
+      },
+      { status: 500 }
+    );
+  }
+}
+
+export async function DELETE(request: NextRequest) {
+  try {
+    const user = getSessionUser(request);
+    if (!user) {
+      return NextResponse.json({ message: "Non authentifie." }, { status: 401 });
+    }
+
+    ensureSchema();
+
+    const deleted = db.prepare("DELETE FROM user_games WHERE userId = @userId").run({ userId: user.id }).changes;
+    return NextResponse.json({ ok: true, deleted });
+  } catch (error) {
+    return NextResponse.json(
+      {
+        message: "Impossible de reinitialiser les parties.",
         error: error instanceof Error ? error.message : "Unknown error"
       },
       { status: 500 }

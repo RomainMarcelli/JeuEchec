@@ -1,5 +1,6 @@
-﻿# Documentation Index
+# Documentation Index
 
+- [Project Reference](../projet.md)
 - [Architecture](./ARCHITECTURE.md)
 - [API Contract](./API.md)
 - [UI and Fullscreen](./UI-UX.md)
