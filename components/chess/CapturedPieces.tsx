@@ -29,15 +29,11 @@ export function CapturedPieces({ title, pieces, score, capturedColor }: Captured
     <div className="captured-row" aria-label={title}>
       <span className="captured-title">{title}</span>
       <div className="captured-pieces">
-        {pieces.length ? (
-          pieces.map((piece, index) => (
-            <span key={`${title}-${piece}-${index}`} className="captured-chip" aria-hidden>
-              {pieceIcons[capturedColor][piece] ?? "\u2022"}
-            </span>
-          ))
-        ) : (
-          <span className="captured-empty">Aucune</span>
-        )}
+        {pieces.map((piece, index) => (
+          <span key={`${title}-${piece}-${index}`} className="captured-chip" aria-hidden>
+            {pieceIcons[capturedColor][piece] ?? "\u2022"}
+          </span>
+        ))}
       </div>
       <span className="captured-score">{score > 0 ? `+${score}` : ""}</span>
     </div>

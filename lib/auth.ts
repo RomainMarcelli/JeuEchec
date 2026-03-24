@@ -153,7 +153,7 @@ export function createUser(params: { username: string; email: string; password: 
   db.prepare(
     `
       INSERT INTO user_profiles (userId, initialElo, currentElo, createdAt, updatedAt)
-      VALUES (@userId, 1200, 1200, @createdAt, @updatedAt)
+      VALUES (@userId, 600, 600, @createdAt, @updatedAt)
     `
   ).run({
     userId,

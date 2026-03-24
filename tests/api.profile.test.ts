@@ -54,8 +54,8 @@ describe("API /api/profile", () => {
     const body = (await response.json()) as { initialElo: number; currentElo: number };
 
     expect(response.status).toBe(200);
-    expect(body.initialElo).toBe(1200);
-    expect(body.currentElo).toBe(1200);
+    expect(body.initialElo).toBe(600);
+    expect(body.currentElo).toBe(600);
   });
 
   it("met a jour les valeurs via POST", async () => {

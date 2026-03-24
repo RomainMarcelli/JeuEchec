@@ -8,8 +8,11 @@ export type AppSection = "play" | "analysis" | "games" | "stats" | "settings";
 interface LeftSidebarProps {
   active: AppSection;
   collapsed: boolean;
+  showGameActions: boolean;
   onSelect: (section: AppSection) => void;
   onToggleCollapse: () => void;
+  onRestartGame: () => void;
+  onCancelGame: () => void;
 }
 
 interface MenuItem {
@@ -24,7 +27,10 @@ const menuItems: MenuItem[] = [
     label: "Jouer",
     icon: (
       <svg viewBox="0 0 24 24" aria-hidden className="menu-icon-svg">
-        <path d="M8 4h8l2 4-2 3v8H8v-8L6 8l2-4zm2 2-1 2h6l-1-2h-4zm0 5v6h4v-6h-4z" fill="currentColor" />
+        <path
+          d="M7 19c0-1.8 1.5-3.2 3.3-3.2h3.4c1.8 0 3.3 1.4 3.3 3.2v1H7v-1zm6.8-12.5a2.8 2.8 0 1 1-5.6 0 2.8 2.8 0 0 1 5.6 0zm-7.1 7.1 1.7-5.4h3.5l2.2 2 1.2-2h2.5l-1.7 5.4h-2.8l-2.1-1.9-1.1 1.9H6.7z"
+          fill="currentColor"
+        />
       </svg>
     )
   },
@@ -66,7 +72,7 @@ const menuItems: MenuItem[] = [
   }
 ];
 
-export function LeftSidebar({ active, collapsed, onSelect, onToggleCollapse }: LeftSidebarProps) {
+export function LeftSidebar({ active, collapsed, showGameActions, onSelect, onToggleCollapse, onRestartGame, onCancelGame }: LeftSidebarProps) {
   return (
     <aside className={clsx("left-sidebar panel", collapsed && "left-sidebar-collapsed")}>
       <div className="left-brand">
@@ -102,6 +108,17 @@ export function LeftSidebar({ active, collapsed, onSelect, onToggleCollapse }: L
           </button>
         ))}
       </nav>
+
+      {!collapsed && showGameActions && (
+        <div className="left-game-actions">
+          <button type="button" className="ghost-btn left-game-action" onClick={onRestartGame}>
+            Recommencer la partie
+          </button>
+          <button type="button" className="ghost-btn left-game-action left-game-action-danger" onClick={onCancelGame}>
+            Annuler la partie
+          </button>
+        </div>
+      )}
     </aside>
   );
 }

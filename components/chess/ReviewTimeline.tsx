@@ -1,7 +1,8 @@
 "use client";
 
+import { useEffect, useRef } from "react";
 import clsx from "clsx";
-import { explainMoveInSimpleLanguage } from "@/lib/chess/analysis";
+import { explainMoveInSimpleLanguage, formatBestMoveUci } from "@/lib/chess/analysis";
 import { qualityPresentation } from "@/lib/chess/classification";
 import { MoveAnalysis } from "@/lib/types";
 
@@ -9,9 +10,20 @@ interface ReviewTimelineProps {
   analysis: MoveAnalysis[];
   selectedPly: number;
   onSelectPly: (ply: number) => void;
+  onShowBestMove?: (ply: number) => void;
 }
 
-export function ReviewTimeline({ analysis, selectedPly, onSelectPly }: ReviewTimelineProps) {
+export function ReviewTimeline({ analysis, selectedPly, onSelectPly, onShowBestMove }: ReviewTimelineProps) {
+  const rowRefs = useRef<Record<number, HTMLElement | null>>({});
+
+  useEffect(() => {
+    const activeRow = rowRefs.current[selectedPly];
+    if (!activeRow) {
+      return;
+    }
+    activeRow.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  }, [selectedPly, analysis.length]);
+
   if (!analysis.length) {
     return <div className="timeline-empty">L&apos;analyse sera disponible a la fin de la partie.</div>;
   }
@@ -23,7 +35,13 @@ export function ReviewTimeline({ analysis, selectedPly, onSelectPly }: ReviewTim
         const quality = qualityPresentation(row.quality);
 
         return (
-          <article key={`review-${row.ply}`} className={clsx("timeline-item", isActive && "timeline-item-active")}>
+          <article
+            key={`review-${row.ply}`}
+            ref={(node) => {
+              rowRefs.current[row.ply] = node;
+            }}
+            className={clsx("timeline-item", isActive && "timeline-item-active")}
+          >
             <button type="button" className="timeline-main" onClick={() => onSelectPly(row.ply)}>
               <span className="timeline-move">
                 {row.ply}. {row.moveSan}
@@ -35,13 +53,15 @@ export function ReviewTimeline({ analysis, selectedPly, onSelectPly }: ReviewTim
             </button>
             {isActive && (
               <div className="timeline-detail">
-                <div>Evaluation: {Math.round(row.evalWhite)} cp</div>
-                <div className="timeline-best">Meilleur coup: {row.bestMoveUci || "n/a"}</div>
-                <button type="button" className="ghost-btn rounded-lg px-2 py-1 text-xs" onClick={() => onSelectPly(row.ply)}>
+                <div className="timeline-best">Meilleur coup: {formatBestMoveUci(row.bestMoveUci)}</div>
+                <button
+                  type="button"
+                  className="ghost-btn rounded-lg px-2 py-1 text-xs"
+                  onClick={() => (onShowBestMove ? onShowBestMove(row.ply) : onSelectPly(row.ply))}
+                >
                   Voir le meilleur coup
                 </button>
                 <div className="timeline-explain">{explainMoveInSimpleLanguage(row)}</div>
-                <div className="timeline-pv">Variante: {row.pv.slice(0, 6).join(" ") || "n/a"}</div>
               </div>
             )}
           </article>

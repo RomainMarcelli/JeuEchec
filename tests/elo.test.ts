@@ -15,6 +15,6 @@ describe("lib/elo", () => {
   });
 
   it("respecte la borne minimale", () => {
-    expect(applyEloResult(100, "loss")).toBe(100);
+    expect(applyEloResult(600, "loss")).toBe(600);
   });
 });

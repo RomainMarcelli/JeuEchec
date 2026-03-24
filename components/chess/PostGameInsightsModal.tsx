@@ -2,7 +2,7 @@
 
 import clsx from "clsx";
 import { EvaluationChart } from "@/components/chess/EvaluationChart";
-import { explainMoveInSimpleLanguage } from "@/lib/chess/analysis";
+import { explainMoveInSimpleLanguage, formatBestMoveUci } from "@/lib/chess/analysis";
 import { qualityPresentation } from "@/lib/chess/classification";
 import { GameResult, MoveAnalysis, MoveQuality } from "@/lib/types";
 
@@ -135,12 +135,10 @@ export function PostGameInsightsModal({
                           <span>{quality.label}</span>
                         </span>
                       </div>
-                      <div className="insight-row-sub">Eval {Math.round(row.evalWhite)} cp | Delta {Math.round(row.delta)} cp</div>
                     </summary>
                     <div className="insight-detail">
-                      <div className="insight-best">Meilleur coup: {row.bestMoveUci || "n/a"}</div>
+                      <div className="insight-best">Meilleur coup: {formatBestMoveUci(row.bestMoveUci)}</div>
                       <div className="insight-explain">{explainMoveInSimpleLanguage(row)}</div>
-                      <div className="insight-pv">Variante: {row.pv.slice(0, 6).join(" ") || "n/a"}</div>
                     </div>
                   </details>
                 );

@@ -26,16 +26,16 @@ function getOrCreateProfile(userId: number) {
     )
     .run({
       userId,
-      initialElo: 1200,
-      currentElo: 1200,
+      initialElo: 600,
+      currentElo: 600,
       createdAt: now,
       updatedAt: now
     });
 
   return {
     id: Number(insert.lastInsertRowid),
-    initialElo: 1200,
-    currentElo: 1200
+    initialElo: 600,
+    currentElo: 600
   };
 }
 
@@ -70,8 +70,8 @@ export async function POST(request: NextRequest) {
     ensureSchema();
 
     const body = (await request.json()) as { initialElo?: number; currentElo?: number };
-    const initialElo = Math.max(100, Math.min(3500, Number(body.initialElo ?? 1200)));
-    const currentElo = Math.max(100, Math.min(3500, Number(body.currentElo ?? initialElo)));
+    const initialElo = Math.max(600, Math.min(2800, Number(body.initialElo ?? 600)));
+    const currentElo = Math.max(600, Math.min(2800, Number(body.currentElo ?? initialElo)));
     const now = new Date().toISOString();
 
     const existing = db

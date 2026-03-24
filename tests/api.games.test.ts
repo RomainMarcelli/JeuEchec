@@ -87,7 +87,7 @@ describe("API /api/games", () => {
     };
 
     expect(response.status).toBe(200);
-    expect(body.profile.currentElo).toBe(1203);
+    expect(body.profile.currentElo).toBe(603);
     expect(body.game.moves).toEqual(["e2e4", "e7e5"]);
     expect(body.game.analysis).toHaveLength(1);
   });

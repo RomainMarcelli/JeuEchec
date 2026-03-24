@@ -38,16 +38,16 @@ function getOrCreateProfile(userId: number) {
     )
     .run({
       userId,
-      initialElo: 1200,
-      currentElo: 1200,
+      initialElo: 600,
+      currentElo: 600,
       createdAt: now,
       updatedAt: now
     });
 
   return {
     id: Number(insert.lastInsertRowid),
-    initialElo: 1200,
-    currentElo: 1200
+    initialElo: 600,
+    currentElo: 600
   };
 }
 
@@ -135,7 +135,7 @@ export async function POST(request: NextRequest) {
       createdAt: now,
       result: body.result,
       playerColor: body.playerColor ?? "white",
-      botElo: Number(body.botElo) || 1200,
+      botElo: eloBefore,
       opening: body.opening ?? null,
       pgn: body.pgn,
       moves: JSON.stringify(body.moves ?? []),

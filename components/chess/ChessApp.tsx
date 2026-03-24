@@ -1,4 +1,3 @@
-
 "use client";
 
 import dynamic from "next/dynamic";
@@ -13,7 +12,7 @@ import { AdvantageBar } from "@/components/chess/AdvantageBar";
 import { CapturedPieces } from "@/components/chess/CapturedPieces";
 import { ReviewTimeline } from "@/components/chess/ReviewTimeline";
 import { EvaluationChart } from "@/components/chess/EvaluationChart";
-import { analyzeGame, summarizeAnalysis } from "@/lib/chess/analysis";
+import { analyzeGame, explainBestMoveChoice, formatBestMoveUci, summarizeAnalysis } from "@/lib/chess/analysis";
 import { detectOpening } from "@/lib/openings";
 import { playSound, setSoundEnabled } from "@/lib/sounds";
 import { stockfishClient } from "@/lib/stockfish/client";
@@ -26,6 +25,8 @@ const Chessboard = dynamic(() => import("react-chessboard").then((module) => mod
 const DEFAULT_BOT_ELO = Number(process.env.NEXT_PUBLIC_DEFAULT_BOT_ELO ?? "600");
 const ENGINE_DEBUG = process.env.NEXT_PUBLIC_ENGINE_DEBUG === "1";
 const HISTORY_RESET_KEY = "echec-history-reset-v2";
+const ANALYSIS_SCOPE_KEY = "echec-analysis-scope";
+const ACTIVE_GAME_KEY = "echec-active-game-v1";
 
 type PromotionChoice = {
   from: Square;
@@ -45,6 +46,27 @@ type CapturedState = {
   blackAdvantage: number;
 };
 
+type AnalysisScope = "player" | "all";
+
+type PersistedGameState = {
+  userId: number;
+  botElo: number;
+  moves: string[];
+  analysis: MoveAnalysis[];
+  analysisPly: number | null;
+  analysisPreviewMode: "played" | "best";
+  lastReplayMoves: string[];
+  gameResult: GameResult | null;
+  finalized: boolean;
+};
+
+function normalizePlayableElo(value: number): number {
+  if (!Number.isFinite(value)) {
+    return 600;
+  }
+  return Math.max(600, Math.min(2800, Math.round(value)));
+}
+
 const PIECE_VALUES: Record<string, number> = {
   p: 1,
   n: 3,
@@ -62,7 +84,7 @@ const START_COUNTS: Record<string, number> = {
 };
 
 function getBotConfig(elo: number) {
-  const clamped = Math.max(600, Math.min(2800, elo));
+  const clamped = normalizePlayableElo(elo);
   const ratio = (clamped - 600) / 2200;
   return {
     skillLevel: Math.round(2 + ratio * 10),
@@ -82,30 +104,6 @@ function getGameResultFromWhitePerspective(game: Chess): GameResult {
   return "draw";
 }
 
-function getStatus(game: Chess, botThinking: boolean): string {
-  if (game.isCheckmate()) {
-    return `Echec et mat. ${game.turn() === "w" ? "Noir" : "Blanc"} gagne.`;
-  }
-  if (game.isStalemate()) {
-    return "Pat.";
-  }
-  if (game.isThreefoldRepetition()) {
-    return "Nulle par repetition.";
-  }
-  if (game.isInsufficientMaterial()) {
-    return "Nulle (materiel insuffisant).";
-  }
-  if (game.isDraw()) {
-    return "Nulle.";
-  }
-  if (botThinking && game.turn() === "b") {
-    return "Le bot reflechit...";
-  }
-  if (game.isCheck()) {
-    return `Echec sur ${game.turn() === "w" ? "blanc" : "noir"}.`;
-  }
-  return `Au trait: ${game.turn() === "w" ? "blanc" : "noir"}.`;
-}
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -209,10 +207,17 @@ function computeCapturedState(fen: string): CapturedState {
   };
 }
 
+
 interface AuthFormState {
   username: string;
   email: string;
   password: string;
+}
+
+interface BestMoveCoachState {
+  ply: number;
+  bestMove: string;
+  reason: string;
 }
 
 export function ChessApp() {
@@ -221,6 +226,7 @@ export function ChessApp() {
   const isMountedRef = useRef(true);
   const botTurnIdRef = useRef(0);
   const boardStageRef = useRef<HTMLDivElement | null>(null);
+  const hasRestoredGameRef = useRef(false);
 
   const [fen, setFen] = useState(gameRef.current.fen());
   const [moves, setMoves] = useState<Move[]>([]);
@@ -228,7 +234,7 @@ export function ChessApp() {
   const [targetHints, setTargetHints] = useState<TargetHint[]>([]);
   const [promotion, setPromotion] = useState<PromotionChoice | null>(null);
 
-  const [botElo, setBotElo] = useState(Number.isFinite(DEFAULT_BOT_ELO) ? DEFAULT_BOT_ELO : 600);
+  const [botElo, setBotElo] = useState(normalizePlayableElo(Number.isFinite(DEFAULT_BOT_ELO) ? DEFAULT_BOT_ELO : 600));
   const [botThinking, setBotThinking] = useState(false);
   const [isReplaying, setIsReplaying] = useState(false);
   const [lastReplayMoves, setLastReplayMoves] = useState<string[]>([]);
@@ -236,10 +242,13 @@ export function ChessApp() {
   const [analysis, setAnalysis] = useState<MoveAnalysis[]>([]);
   const [analysisProgress, setAnalysisProgress] = useState<{ done: number; total: number } | null>(null);
   const [analysisPly, setAnalysisPly] = useState<number | null>(null);
+  const [analysisPreviewMode, setAnalysisPreviewMode] = useState<"played" | "best">("played");
+  const [analysisScope, setAnalysisScope] = useState<AnalysisScope>("player");
   const [liveEvalCp, setLiveEvalCp] = useState(0);
 
   const [profile, setProfile] = useState<ProfileResponse | null>(null);
   const [history, setHistory] = useState<StoredGame[]>([]);
+  const [eloInput, setEloInput] = useState("600");
 
   const [authUser, setAuthUser] = useState<AuthUser | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
@@ -254,6 +263,7 @@ export function ChessApp() {
   const [gameResult, setGameResult] = useState<GameResult | null>(null);
   const [showInsights, setShowInsights] = useState(false);
   const [insightsView, setInsightsView] = useState<"summary" | "full">("summary");
+  const [bestMoveCoach, setBestMoveCoach] = useState<BestMoveCoachState | null>(null);
 
   const [activeSection, setActiveSection] = useState<AppSection>("play");
   const [isFocusMode, setIsFocusMode] = useState(false);
@@ -360,6 +370,9 @@ export function ChessApp() {
     const soundOn = savedSound ? savedSound === "on" : false;
     setIsSoundOn(soundOn);
     setSoundEnabled(soundOn);
+
+    const savedScope = window.localStorage.getItem(ANALYSIS_SCOPE_KEY);
+    setAnalysisScope(savedScope === "all" ? "all" : "player");
   }, []);
 
   useEffect(() => {
@@ -373,32 +386,145 @@ export function ChessApp() {
   }, [isSoundOn]);
 
   useEffect(() => {
-    if (!boardStageRef.current) {
+    window.localStorage.setItem(ANALYSIS_SCOPE_KEY, analysisScope);
+  }, [analysisScope]);
+
+  useEffect(() => {
+    if (!authUser || hasRestoredGameRef.current) {
       return;
     }
 
-    const node = boardStageRef.current;
-    const updateBoardSize = () => {
-      const rect = node.getBoundingClientRect();
-      const next = Math.floor(Math.min(rect.width, rect.height));
-      if (!Number.isFinite(next) || next <= 0) {
+    try {
+      const raw = window.localStorage.getItem(ACTIVE_GAME_KEY);
+      if (!raw) {
         return;
       }
-      const minSize = isFocusMode ? 420 : 340;
-      const maxSize = isFocusMode ? 1120 : 980;
-      setBoardSize(Math.max(minSize, Math.min(maxSize, next)));
+      const parsed = JSON.parse(raw) as PersistedGameState;
+      if (parsed.userId !== authUser.id) {
+        return;
+      }
+
+      if (Number.isFinite(parsed.botElo)) {
+        setBotElo(normalizePlayableElo(parsed.botElo));
+      }
+
+      const replay = new Chess();
+      for (const uci of parsed.moves ?? []) {
+        const move = parseUci(uci);
+        if (!move) {
+          continue;
+        }
+        replay.move(move);
+      }
+
+      gameRef.current = replay;
+      finalizedRef.current = Boolean(parsed.finalized);
+
+      setAnalysis(Array.isArray(parsed.analysis) ? parsed.analysis : []);
+      setAnalysisPly(typeof parsed.analysisPly === "number" ? parsed.analysisPly : null);
+      setAnalysisPreviewMode(parsed.analysisPreviewMode === "best" ? "best" : "played");
+      setLastReplayMoves(Array.isArray(parsed.lastReplayMoves) ? parsed.lastReplayMoves : []);
+      setGameResult(parsed.gameResult ?? null);
+      refreshState();
+    } catch {
+      window.localStorage.removeItem(ACTIVE_GAME_KEY);
+    } finally {
+      hasRestoredGameRef.current = true;
+    }
+  }, [authUser, refreshState]);
+
+  useEffect(() => {
+    if (!authUser) {
+      hasRestoredGameRef.current = false;
+    }
+  }, [authUser]);
+
+  useEffect(() => {
+    if (!profile) {
+      return;
+    }
+    setBotElo(normalizePlayableElo(profile.currentElo));
+    setEloInput(String(normalizePlayableElo(profile.currentElo)));
+  }, [profile]);
+
+  useEffect(() => {
+    if (!authUser || !hasRestoredGameRef.current) {
+      return;
+    }
+
+    if (!moves.length && !analysis.length && !lastReplayMoves.length) {
+      window.localStorage.removeItem(ACTIVE_GAME_KEY);
+      return;
+    }
+
+    const payload: PersistedGameState = {
+      userId: authUser.id,
+      botElo,
+      moves: moves.map((move) => toUci(move)),
+      analysis,
+      analysisPly,
+      analysisPreviewMode,
+      lastReplayMoves,
+      gameResult,
+      finalized: finalizedRef.current
     };
 
-    updateBoardSize();
-    const observer = new ResizeObserver(updateBoardSize);
-    observer.observe(node);
-    window.addEventListener("resize", updateBoardSize);
+    window.localStorage.setItem(ACTIVE_GAME_KEY, JSON.stringify(payload));
+  }, [analysis, analysisPly, analysisPreviewMode, authUser, botElo, gameResult, lastReplayMoves, moves]);
+
+  const updateBoardSize = useCallback(() => {
+    const node = boardStageRef.current;
+    if (!node) {
+      return;
+    }
+
+    const rect = node.getBoundingClientRect();
+    const verticalPadding = isFocusMode ? 36 : 116;
+    const viewportLimit = window.innerHeight - verticalPadding;
+    const widthLimit = rect.width - 50;
+    const heightLimit = rect.height > 0 ? rect.height - 8 : viewportLimit;
+    const next = Math.floor(Math.min(widthLimit, heightLimit, viewportLimit));
+
+    if (!Number.isFinite(next) || next <= 0) {
+      return;
+    }
+
+    const minSize = isFocusMode ? 220 : 180;
+    const maxSize = isFocusMode ? 1120 : 1040;
+    setBoardSize(Math.max(minSize, Math.min(maxSize, next)));
+  }, [isFocusMode]);
+
+  useEffect(() => {
+    if (activeSection !== "play" || !boardStageRef.current) {
+      return;
+    }
+
+    let raf1 = 0;
+    let raf2 = 0;
+    const runMeasure = () => updateBoardSize();
+
+    runMeasure();
+    raf1 = window.requestAnimationFrame(runMeasure);
+    raf2 = window.requestAnimationFrame(() => window.requestAnimationFrame(runMeasure));
+    const timeoutA = window.setTimeout(runMeasure, 120);
+    const timeoutB = window.setTimeout(runMeasure, 280);
+
+    const observer = new ResizeObserver(runMeasure);
+    observer.observe(boardStageRef.current);
+
+    window.addEventListener("resize", runMeasure);
+    window.addEventListener("orientationchange", runMeasure);
 
     return () => {
       observer.disconnect();
-      window.removeEventListener("resize", updateBoardSize);
+      window.removeEventListener("resize", runMeasure);
+      window.removeEventListener("orientationchange", runMeasure);
+      window.cancelAnimationFrame(raf1);
+      window.cancelAnimationFrame(raf2);
+      window.clearTimeout(timeoutA);
+      window.clearTimeout(timeoutB);
     };
-  }, [isFocusMode]);
+  }, [activeSection, analysisPly, isFocusMode, isReviewMode, isSidebarCollapsed, updateBoardSize]);
 
   const reviewFen = useMemo(() => {
     if (!reviewGame) {
@@ -408,28 +534,37 @@ export function ChessApp() {
   }, [reviewGame, reviewPly]);
 
   const analysisSource = reviewGame?.analysis ?? analysis;
+  const playerSide = useMemo<"w" | "b">(() => (reviewGame?.playerColor === "black" ? "b" : "w"), [reviewGame?.playerColor]);
+  const playerAnalysis = useMemo(() => analysisSource.filter((row) => row.side === playerSide), [analysisSource, playerSide]);
+  const scopedAnalysis = useMemo(() => (analysisScope === "all" ? analysisSource : playerAnalysis), [analysisScope, analysisSource, playerAnalysis]);
   const analysisPreviewFen = useMemo(() => {
-    if (reviewGame || !analysisPly || !analysisSource[analysisPly - 1]) {
+    if (!analysisPly || !analysisSource[analysisPly - 1]) {
       return null;
     }
-    return analysisSource[analysisPly - 1].fenAfter;
-  }, [analysisPly, analysisSource, reviewGame]);
+    const row = analysisSource[analysisPly - 1];
+    if (analysisPreviewMode === "played") {
+      return row.fenAfter;
+    }
+    if (!row.bestMoveUci) {
+      return row.fenBefore;
+    }
+    const replay = new Chess(row.fenBefore);
+    const parsed = parseUci(row.bestMoveUci);
+    if (parsed) {
+      replay.move(parsed);
+    }
+    return replay.fen();
+  }, [analysisPly, analysisPreviewMode, analysisSource]);
 
-  const displayFen = reviewFen ?? analysisPreviewFen ?? fen;
+  const displayFen = analysisPreviewFen ?? reviewFen ?? fen;
   const capturedState = useMemo(() => computeCapturedState(displayFen), [displayFen]);
 
   const opening = useMemo(() => detectOpening(moves.map((move) => move.san)), [moves]);
-  const liveStatus = getStatus(gameRef.current, botThinking);
-  const status = isReviewMode
-    ? `Mode review - coup ${reviewPly}/${reviewGame?.moves.length ?? 0}`
-    : analysisPly
-      ? `Analyse - coup ${analysisPly}/${analysisSource.length}`
-      : liveStatus;
 
   const reviewSanMoves = useMemo(() => deriveSanMoves(reviewGame), [reviewGame]);
   const displaySanMoves = isReviewMode ? reviewSanMoves.slice(0, reviewPly) : moves.map((move) => move.san);
 
-  const analysisSummary = useMemo(() => summarizeAnalysis(analysisSource), [analysisSource]);
+  const analysisSummary = useMemo(() => summarizeAnalysis(scopedAnalysis), [scopedAnalysis]);
 
   const displayEvalCp = useMemo(() => {
     if (isReviewMode) {
@@ -458,6 +593,7 @@ export function ChessApp() {
         setSelectedSquare(null);
         setTargetHints([]);
         setAnalysisPly(null);
+        setAnalysisPreviewMode("played");
         refreshState();
 
         if (game.isGameOver()) {
@@ -772,12 +908,13 @@ export function ChessApp() {
     [makeMove, promotion]
   );
 
-  const handleNewGame = useCallback(() => {
+  const resetBoardState = useCallback(() => {
     gameRef.current = new Chess();
     finalizedRef.current = false;
     setAnalysis([]);
     setAnalysisProgress(null);
     setAnalysisPly(null);
+    setAnalysisPreviewMode("played");
     setPromotion(null);
     setSelectedSquare(null);
     setTargetHints([]);
@@ -787,10 +924,27 @@ export function ChessApp() {
     setGameResult(null);
     setReviewGame(null);
     setReviewPly(0);
+    setBestMoveCoach(null);
     setActiveSection("play");
-    playSound("start");
     refreshState();
   }, [refreshState]);
+
+  const handleNewGame = useCallback(() => {
+    resetBoardState();
+    playSound("start");
+  }, [resetBoardState]);
+
+  const handleRestartCurrentGame = useCallback(() => {
+    resetBoardState();
+    playSound("start");
+  }, [resetBoardState]);
+
+  const handleCancelCurrentGame = useCallback(() => {
+    resetBoardState();
+    setLastReplayMoves([]);
+    setError(null);
+    window.localStorage.removeItem(ACTIVE_GAME_KEY);
+  }, [resetBoardState]);
 
   const handleReplay = useCallback(async () => {
     if (botThinking) {
@@ -800,8 +954,11 @@ export function ChessApp() {
     if (reviewGame) {
       setIsReplaying(true);
       setReviewPly(0);
+      setAnalysisPly(null);
+      setAnalysisPreviewMode("played");
       for (let i = 1; i <= reviewGame.moves.length; i += 1) {
         setReviewPly(i);
+        setAnalysisPly(i);
         await delay(220);
       }
       setIsReplaying(false);
@@ -829,42 +986,41 @@ export function ChessApp() {
   }, [botThinking, lastReplayMoves, refreshState, reviewGame]);
 
   const handleSetInitialElo = useCallback(async () => {
-    const proposed = window.prompt("Definir votre ELO initial", String(profile?.currentElo ?? 1200));
-    if (!proposed) {
-      return;
-    }
-
-    const value = Number(proposed);
-    if (Number.isNaN(value)) {
+    const value = Number(eloInput);
+    if (!Number.isFinite(value)) {
+      setError("Veuillez entrer un ELO valide.");
       return;
     }
 
     try {
+      const normalized = normalizePlayableElo(value);
       const response = await fetchJson<ProfileResponse>("/api/profile", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ initialElo: value, currentElo: value })
+        body: JSON.stringify({ initialElo: normalized, currentElo: normalized })
       });
       setProfile(response);
+      setEloInput(String(response.currentElo));
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Impossible de mettre a jour l'ELO.");
     }
-  }, [profile?.currentElo]);
+  }, [eloInput]);
 
   const handleOpenAnalysis = useCallback(() => {
-    if (!analysisSource.length && !analysisProgress) {
+    if (!scopedAnalysis.length && !analysisProgress) {
       setError("Analyse complete disponible apres la fin de partie.");
       return;
     }
     setShowInsights(true);
     setInsightsView("full");
-  }, [analysisProgress, analysisSource.length]);
+  }, [analysisProgress, scopedAnalysis.length]);
 
   const handleOpenReviewGame = useCallback((game: StoredGame) => {
     setReviewGame(game);
     setReviewPly(game.moves.length);
-    setAnalysisPly(null);
+    setAnalysisPly(game.moves.length);
+    setAnalysisPreviewMode("played");
     setActiveSection("analysis");
     setError(null);
   }, []);
@@ -873,30 +1029,51 @@ export function ChessApp() {
     setReviewGame(null);
     setReviewPly(0);
     setAnalysisPly(null);
+    setAnalysisPreviewMode("played");
     setActiveSection("play");
   }, []);
 
   const handleReviewPrevious = useCallback(() => {
     if (reviewGame) {
-      setReviewPly((value) => Math.max(0, value - 1));
+      setReviewPly((value) => {
+        const next = Math.max(0, value - 1);
+        setAnalysisPly(next > 0 ? next : null);
+        setAnalysisPreviewMode("played");
+        return next;
+      });
       return;
     }
 
-    if (analysisPly) {
-      setAnalysisPly((value) => (value ? Math.max(1, value - 1) : value));
+    if (scopedAnalysis.length) {
+      const current = analysisPly ?? scopedAnalysis[scopedAnalysis.length - 1].ply;
+      const currentIndex = scopedAnalysis.findIndex((row) => row.ply >= current);
+      const safeIndex = currentIndex >= 0 ? currentIndex : scopedAnalysis.length - 1;
+      const previousIndex = Math.max(0, safeIndex - 1);
+      setAnalysisPreviewMode("played");
+      setAnalysisPly(scopedAnalysis[previousIndex]?.ply ?? null);
     }
-  }, [analysisPly, reviewGame]);
+  }, [analysisPly, reviewGame, scopedAnalysis]);
 
   const handleReviewNext = useCallback(() => {
     if (reviewGame) {
-      setReviewPly((value) => Math.min(reviewGame.moves.length, value + 1));
+      setReviewPly((value) => {
+        const next = Math.min(reviewGame.moves.length, value + 1);
+        setAnalysisPly(next > 0 ? next : null);
+        setAnalysisPreviewMode("played");
+        return next;
+      });
       return;
     }
 
-    if (analysisPly) {
-      setAnalysisPly((value) => (value ? Math.min(analysisSource.length, value + 1) : value));
+    if (scopedAnalysis.length) {
+      const current = analysisPly ?? scopedAnalysis[0].ply;
+      const currentIndex = scopedAnalysis.findIndex((row) => row.ply >= current);
+      const safeIndex = currentIndex >= 0 ? currentIndex : 0;
+      const nextIndex = Math.min(scopedAnalysis.length - 1, safeIndex + 1);
+      setAnalysisPreviewMode("played");
+      setAnalysisPly(scopedAnalysis[nextIndex]?.ply ?? null);
     }
-  }, [analysisPly, analysisSource.length, reviewGame]);
+  }, [analysisPly, reviewGame, scopedAnalysis]);
 
   const handleResetHistory = useCallback(async () => {
     setIsResettingHistory(true);
@@ -955,15 +1132,28 @@ export function ChessApp() {
       setAuthUser(null);
       setProfile(null);
       setHistory([]);
-      handleNewGame();
+      resetBoardState();
+      window.localStorage.removeItem(ACTIVE_GAME_KEY);
       setActiveSection("settings");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Impossible de se deconnecter.");
     }
-  }, [handleNewGame]);
+  }, [resetBoardState]);
 
   const squareStyles = useMemo(() => {
     const styles: Record<string, CSSProperties> = {};
+
+    if (analysisPly && analysisSource[analysisPly - 1]) {
+      const row = analysisSource[analysisPly - 1];
+      const highlightedMove = analysisPreviewMode === "best" ? row.bestMoveUci : row.moveUci;
+      const move = parseUci(highlightedMove);
+      if (move) {
+        const color = analysisPreviewMode === "best" ? "rgba(34, 197, 94, 0.30)" : "rgba(56, 189, 248, 0.28)";
+        styles[move.from] = { background: color };
+        styles[move.to] = { background: color };
+      }
+      return styles;
+    }
 
     if (isReviewMode) {
       const uci = reviewGame?.moves[reviewPly - 1];
@@ -971,16 +1161,6 @@ export function ChessApp() {
       if (parsed) {
         styles[parsed.from] = { background: "rgba(245, 158, 11, 0.30)" };
         styles[parsed.to] = { background: "rgba(245, 158, 11, 0.30)" };
-      }
-      return styles;
-    }
-
-    if (analysisPly && analysisSource[analysisPly - 1]) {
-      const row = analysisSource[analysisPly - 1];
-      const move = parseUci(row.moveUci);
-      if (move) {
-        styles[move.from] = { background: "rgba(56, 189, 248, 0.28)" };
-        styles[move.to] = { background: "rgba(56, 189, 248, 0.28)" };
       }
       return styles;
     }
@@ -1009,16 +1189,107 @@ export function ChessApp() {
     }
 
     return styles;
-  }, [analysisPly, analysisSource, isReviewMode, moves, reviewGame, reviewPly, selectedSquare, targetHints]);
+  }, [analysisPly, analysisPreviewMode, analysisSource, isReviewMode, moves, reviewGame, reviewPly, selectedSquare, targetHints]);
 
   const totalGames = history.length;
   const wins = history.filter((game) => game.result === "win").length;
   const losses = history.filter((game) => game.result === "loss").length;
   const draws = history.filter((game) => game.result === "draw").length;
 
-  const selectedTimelinePly = isReviewMode ? Math.max(reviewPly, 1) : Math.max(analysisPly ?? moves.length, 1);
+  const selectedTimelinePly = useMemo(() => {
+    const fallback = scopedAnalysis[0]?.ply ?? 1;
+    const current = isReviewMode ? Math.max(reviewPly, 1) : Math.max(analysisPly ?? moves.length, 1);
+    if (scopedAnalysis.some((row) => row.ply === current)) {
+      return current;
+    }
+    const previous = [...scopedAnalysis].reverse().find((row) => row.ply <= current);
+    return previous?.ply ?? fallback;
+  }, [analysisPly, isReviewMode, moves.length, reviewPly, scopedAnalysis]);
+  const isPlaySection = activeSection === "play";
+  const hasOngoingGame = moves.length > 0 && !gameRef.current.isGameOver() && !isReviewMode;
 
-  const showAnalysisSide = isFocusMode || activeSection === "analysis" || activeSection === "play";
+  useEffect(() => {
+    if (activeSection !== "play" && isFocusMode) {
+      setIsFocusMode(false);
+    }
+  }, [activeSection, isFocusMode]);
+
+  useEffect(() => {
+    if (!bestMoveCoach) {
+      return;
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setBestMoveCoach(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [bestMoveCoach]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") {
+        return;
+      }
+      if (!isReviewMode && !analysisPly) {
+        return;
+      }
+
+      const target = event.target as HTMLElement | null;
+      const tag = target?.tagName.toLowerCase();
+      if (tag === "input" || tag === "textarea" || tag === "select" || target?.isContentEditable) {
+        return;
+      }
+
+      event.preventDefault();
+      if (event.key === "ArrowLeft") {
+        handleReviewPrevious();
+      } else {
+        handleReviewNext();
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [analysisPly, handleReviewNext, handleReviewPrevious, isReviewMode]);
+
+  const handleTimelineSelect = useCallback(
+    (ply: number) => {
+      if (!analysisSource[ply - 1]) {
+        return;
+      }
+      if (reviewGame) {
+        setReviewPly(ply);
+      }
+      setAnalysisPly(ply);
+      setAnalysisPreviewMode("played");
+      setBestMoveCoach(null);
+      setActiveSection("play");
+    },
+    [analysisSource, reviewGame]
+  );
+
+  const handleShowBestMove = useCallback(
+    (ply: number) => {
+      const row = analysisSource[ply - 1];
+      if (!row) {
+        return;
+      }
+      if (reviewGame) {
+        setReviewPly(ply);
+      }
+      setAnalysisPly(ply);
+      setAnalysisPreviewMode("best");
+      setActiveSection("play");
+      setBestMoveCoach({
+        ply,
+        bestMove: formatBestMoveUci(row.bestMoveUci),
+        reason: explainBestMoveChoice(row)
+      });
+    },
+    [analysisSource, reviewGame]
+  );
 
   if (authLoading) {
     return (
@@ -1045,30 +1316,15 @@ export function ChessApp() {
         <LeftSidebar
           active={activeSection}
           collapsed={isSidebarCollapsed}
+          showGameActions={hasOngoingGame}
           onSelect={setActiveSection}
           onToggleCollapse={() => setIsSidebarCollapsed((value) => !value)}
+          onRestartGame={handleRestartCurrentGame}
+          onCancelGame={handleCancelCurrentGame}
         />
       )}
 
       <section className={clsx("center-column panel", isFocusMode && "center-column-focus")}>
-        {!isFocusMode && (
-          <header className="center-header">
-            <div className="header-title-wrap">
-              <h2 className="center-title">Echec Pro Arena</h2>
-              <p className="center-subtitle">{status}</p>
-            </div>
-
-            <div className="header-actions">
-              {authUser && <span className="status-pill">{authUser.username}</span>}
-              {(isReviewMode || analysisPly) && (
-                <button type="button" className="ghost-btn icon-btn" onClick={handleReviewPrevious} aria-label="Coup precedent">
-                  &larr;
-                </button>
-              )}
-            </div>
-          </header>
-        )}
-
         {!authUser ? (
           <div className="auth-card">
             <h2>{authMode === "login" ? "Connexion" : "Creation de compte"}</h2>
@@ -1109,80 +1365,270 @@ export function ChessApp() {
           </div>
         ) : (
           <>
-            <button
-              type="button"
-              className="ghost-btn fullscreen-floating-btn"
-              onClick={() => setIsFocusMode((value) => !value)}
-              aria-label={isFocusMode ? "Quitter le plein ecran" : "Passer en plein ecran"}
-            >
-              <svg viewBox="0 0 24 24" className="menu-icon-svg" aria-hidden>
-                <path fill="currentColor" d="M7 14H5v5h5v-2H7v-3zm12 3h-3v2h5v-5h-2v3zM7 7h3V5H5v5h2V7zm12 3h2V5h-5v2h3v3z" />
-              </svg>
-            </button>
+            {isPlaySection ? (
+              <>
+                <div className={clsx("play-layout", (isReviewMode || Boolean(analysisPly)) && "play-layout-review")}>
+                  <div className="board-zone board-zone-play">
+                    <CapturedPieces title="Captures noires" pieces={capturedState.byBlack} score={capturedState.blackAdvantage} capturedColor="w" />
+                    <div className="board-stage" ref={boardStageRef}>
+                      <div
+                        className="board-shell"
+                        style={{ width: boardSize, height: boardSize }}
+                        onDoubleClick={(event) => {
+                          const target = event.target as HTMLElement;
+                          if (target.tagName.toLowerCase() === "img") {
+                            return;
+                          }
+                          setIsFocusMode((value) => !value);
+                        }}
+                      >
+                        <Chessboard
+                          id="main-board"
+                          position={displayFen}
+                          boardWidth={boardSize}
+                          onPieceDrop={handlePlayerDrop}
+                          onSquareClick={isReviewMode || Boolean(analysisPly) ? undefined : handleSquareSelection}
+                          boardOrientation="white"
+                          customSquareStyles={squareStyles}
+                          animationDuration={210}
+                          arePiecesDraggable={!isReviewMode && !analysisPly && !botThinking && !gameRef.current.isGameOver() && !isReplaying}
+                        />
+                      </div>
+                      <AdvantageBar evalCp={displayEvalCp} />
+                    </div>
+                    <CapturedPieces title="Captures blanches" pieces={capturedState.byWhite} score={capturedState.whiteAdvantage} capturedColor="b" />
+                  </div>
 
-            <div className="board-zone">
-              {!isFocusMode && <CapturedPieces title="Captures blanches" pieces={capturedState.byWhite} score={capturedState.whiteAdvantage} capturedColor="b" />}
+                  {(isReviewMode || Boolean(analysisPly)) && (
+                    <aside className="play-review panel">
+                      <div className="history-head">
+                        <h4>Review</h4>
+                        <div className="footer-actions review-nav-actions">
+                          <button type="button" onClick={handleReviewPrevious} className="ghost-btn rounded-xl px-3 py-2 text-sm review-nav-btn">
+                            Precedent
+                          </button>
+                          <button type="button" onClick={handleReviewNext} className="ghost-btn rounded-xl px-3 py-2 text-sm review-nav-btn">
+                            Suivant
+                          </button>
+                        </div>
+                      </div>
 
-              <div className="board-stage" ref={boardStageRef}>
-                <div className="board-shell">
-                  <Chessboard
-                    id="main-board"
-                    position={displayFen}
-                    boardWidth={boardSize}
-                    onPieceDrop={handlePlayerDrop}
-                    onSquareClick={isReviewMode || Boolean(analysisPly) ? undefined : handleSquareSelection}
-                    boardOrientation="white"
-                    customSquareStyles={squareStyles}
-                    animationDuration={210}
-                    arePiecesDraggable={!isReviewMode && !analysisPly && !botThinking && !gameRef.current.isGameOver() && !isReplaying}
-                  />
-                </div>
-                <AdvantageBar evalCp={displayEvalCp} />
-              </div>
-
-              {!isFocusMode && <CapturedPieces title="Captures noires" pieces={capturedState.byBlack} score={capturedState.blackAdvantage} capturedColor="w" />}
-            </div>
-
-            {!isFocusMode && (
-              <footer className="center-footer">
-                <div className="footer-pills">
-                  <span className="status-pill">{opening ?? "Ouverture inconnue"}</span>
-                  <span className="status-pill">Bot: {botThinking ? "En calcul" : "Pret"}</span>
-                  <span className="status-pill">ELO bot: {botElo}</span>
-                </div>
-
-                <div className="footer-actions">
-                  <button type="button" onClick={handleReplay} className="action-btn rounded-xl px-3 py-2 text-sm font-semibold text-white">
-                    Rejouer
-                  </button>
-                  {isReviewMode || analysisPly ? (
-                    <>
-                      <button type="button" onClick={handleReviewPrevious} className="ghost-btn rounded-xl px-3 py-2 text-sm">
-                        Coup precedent
-                      </button>
-                      <button type="button" onClick={handleReviewNext} className="ghost-btn rounded-xl px-3 py-2 text-sm">
-                        Coup suivant
-                      </button>
-                      <button type="button" onClick={handleCloseReview} className="ghost-btn rounded-xl px-3 py-2 text-sm">
-                        Quitter review
-                      </button>
-                    </>
-                  ) : (
-                    <label className="slider-box rounded-xl border border-[color:var(--border)] px-3 py-2 text-sm">
-                      ELO bot: {botElo}
-                      <input
-                        type="range"
-                        min={600}
-                        max={2800}
-                        step={50}
-                        value={botElo}
-                        onChange={(event) => setBotElo(Number(event.target.value))}
-                        className="mt-1 w-full accent-sky-500"
+                      <ReviewTimeline
+                        analysis={scopedAnalysis}
+                        selectedPly={selectedTimelinePly}
+                        onSelectPly={handleTimelineSelect}
+                        onShowBestMove={handleShowBestMove}
                       />
-                    </label>
+                    </aside>
                   )}
                 </div>
-              </footer>
+              </>
+            ) : (
+              <div className={clsx("section-stack", activeSection === "games" && "section-stack-games", activeSection === "settings" && "section-stack-settings")}>
+                {activeSection === "analysis" && (
+                  <>
+                    <div className="history-card">
+                      <div className="history-head">
+                        <h4>Analyse</h4>
+                        <div className="footer-actions">
+                          {analysisProgress && (
+                            <span className="right-progress">
+                              Analyse: {analysisProgress.done}/{analysisProgress.total}
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            className="ghost-btn rounded-xl px-3 py-2 text-sm"
+                            onClick={() => setAnalysisScope((value) => (value === "player" ? "all" : "player"))}
+                          >
+                            {analysisScope === "player" ? "Voir tous les coups" : "Voir mes coups"}
+                          </button>
+                        </div>
+                      </div>
+                      <EvaluationChart analysis={scopedAnalysis} />
+                      <ReviewTimeline
+                        analysis={scopedAnalysis}
+                        selectedPly={selectedTimelinePly}
+                        onSelectPly={handleTimelineSelect}
+                        onShowBestMove={handleShowBestMove}
+                      />
+                    </div>
+
+                    <div className="history-card">
+                      <div className="history-head">
+                        <h4>Navigation review</h4>
+                      </div>
+                      <div className="footer-actions review-nav-actions">
+                        <button type="button" onClick={handleReviewPrevious} className="ghost-btn rounded-xl px-3 py-2 text-sm review-nav-btn">
+                          Coup precedent
+                        </button>
+                        <button type="button" onClick={handleReviewNext} className="ghost-btn rounded-xl px-3 py-2 text-sm review-nav-btn">
+                          Coup suivant
+                        </button>
+                        <button type="button" onClick={handleReplay} className="ghost-btn rounded-xl px-3 py-2 text-sm review-nav-btn">
+                          Rejouer
+                        </button>
+                        {isReviewMode && (
+                          <button type="button" onClick={handleCloseReview} className="ghost-btn rounded-xl px-3 py-2 text-sm review-nav-btn">
+                            Quitter review
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="move-table">
+                      <h4>Coups</h4>
+                      <div className="move-grid">
+                        {Array.from({ length: Math.ceil(displaySanMoves.length / 2) }).map((_, index) => {
+                          const whiteMove = displaySanMoves[index * 2];
+                          const blackMove = displaySanMoves[index * 2 + 1];
+                          return (
+                            <div key={`move-row-${index}`} className="move-row">
+                              <span className="move-num">{index + 1}.</span>
+                              <span>{whiteMove ?? "-"}</span>
+                              <span>{blackMove ?? "-"}</span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </>
+                )}
+
+                {activeSection === "games" && (
+                  <div className="history-card history-card-page">
+                    <div className="history-head">
+                      <h4>Historique des parties</h4>
+                      <button type="button" className="ghost-btn rounded-xl px-2 py-1 text-xs" onClick={handleResetHistory} disabled={isResettingHistory}>
+                        {isResettingHistory ? "Reset..." : "Reset"}
+                      </button>
+                    </div>
+                    <div className="history-list history-list-page">
+                      {history.map((entry) => (
+                        <button key={entry.id} type="button" className="history-item history-item-page" onClick={() => handleOpenReviewGame(entry)}>
+                          <div className="history-item-head">
+                            <span
+                              className={clsx(
+                                "history-result",
+                                entry.result === "win" && "history-result-win",
+                                entry.result === "loss" && "history-result-loss",
+                                entry.result === "draw" && "history-result-draw"
+                              )}
+                            >
+                              {entry.result === "win" ? "Victoire" : entry.result === "loss" ? "Defaite" : "Nul"}
+                            </span>
+                            <span>vs bot {entry.botElo}</span>
+                          </div>
+                          <div className="history-meta">{entry.opening || "Ouverture non reconnue"}</div>
+                          <div className="history-meta">{new Date(entry.createdAt).toLocaleString("fr-FR")}</div>
+                        </button>
+                      ))}
+                      {!history.length && <div className="history-empty">Aucune partie pour le moment.</div>}
+                    </div>
+                  </div>
+                )}
+
+                {activeSection === "stats" && (
+                  <div className="stats-card">
+                    <h4>Statistiques</h4>
+                    <div className="stats-grid">
+                      <div className="stat-card">
+                        <span>Total</span>
+                        <strong>{totalGames}</strong>
+                      </div>
+                      <div className="stat-card">
+                        <span>Victoires</span>
+                        <strong>{wins}</strong>
+                      </div>
+                      <div className="stat-card">
+                        <span>Defaites</span>
+                        <strong>{losses}</strong>
+                      </div>
+                      <div className="stat-card">
+                        <span>Nuls</span>
+                        <strong>{draws}</strong>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {activeSection === "settings" && (
+                  <>
+                    <div className="settings-card settings-card-hero">
+                      <h4>Parametres de jeu</h4>
+                      <p className="settings-lead">Le bot suit automatiquement ton ELO pour garder un niveau adapte a ta progression.</p>
+                      <div className="settings-metrics">
+                        <article className="settings-metric-card">
+                          <span className="settings-metric-label">ELO joueur</span>
+                          <strong className="settings-metric-value">{profile?.currentElo ?? "..."}</strong>
+                        </article>
+                        <article className="settings-metric-card">
+                          <span className="settings-metric-label">ELO bot (auto)</span>
+                          <strong className="settings-metric-value">{botElo}</strong>
+                        </article>
+                      </div>
+
+                      <div className="settings-grid">
+                        <label className="settings-input-wrap" htmlFor="initial-elo-input">
+                          <span>ELO de depart</span>
+                          <input
+                            id="initial-elo-input"
+                            type="number"
+                            min={600}
+                            max={2800}
+                            step={1}
+                            className="settings-input"
+                            value={eloInput}
+                            onChange={(event) => setEloInput(event.target.value)}
+                          />
+                        </label>
+
+                        <div className="settings-action-grid">
+                          <button type="button" className="settings-action-btn settings-action-primary" onClick={handleSetInitialElo}>
+                            Appliquer ELO
+                          </button>
+                          <button type="button" className="settings-action-btn" onClick={handleNewGame}>
+                            Restart
+                          </button>
+                          <button type="button" className="settings-action-btn" onClick={handleOpenAnalysis}>
+                            Analyse
+                          </button>
+                          <button
+                            type="button"
+                            className="settings-action-btn"
+                            onClick={() => setAnalysisScope((value) => (value === "player" ? "all" : "player"))}
+                          >
+                            Analyse: {analysisScope === "player" ? "Mes coups" : "Tous les coups"}
+                          </button>
+                          <button type="button" className="settings-action-btn" onClick={() => setIsSoundOn((value) => !value)}>
+                            {isSoundOn ? "Son: ON" : "Son: OFF"}
+                          </button>
+                          <button type="button" className="settings-action-btn" onClick={() => setIsDark((value) => !value)}>
+                            {isDark ? "Mode clair" : "Mode sombre"}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="settings-card">
+                      <h4>Compte</h4>
+                      {authUser ? (
+                        <div className="settings-grid">
+                          <div className="settings-row">Pseudo: {authUser.username}</div>
+                          <div className="settings-row">Email: {authUser.email}</div>
+                          <button type="button" className="ghost-btn rounded-xl px-3 py-2 text-sm" onClick={handleLogout}>
+                            Deconnexion
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="settings-grid">
+                          <div className="settings-row">Connectez-vous via le formulaire central.</div>
+                        </div>
+                      )}
+                    </div>
+                  </>
+                )}
+              </div>
             )}
           </>
         )}
@@ -1190,162 +1636,44 @@ export function ChessApp() {
         {error && <div className="error-banner">{error}</div>}
       </section>
 
-      <aside className={clsx("right-column panel", isFocusMode && "right-column-focus")}>
-        <div className="right-header">
-          <h3>{isFocusMode ? "Analyse" : activeSection === "play" ? "Historique" : activeSection === "analysis" ? "Analyse" : activeSection === "games" ? "Parties" : activeSection === "settings" ? "Parametres" : "Statistiques"}</h3>
-          {analysisProgress && (
-            <span className="right-progress">
-              Analyse: {analysisProgress.done}/{analysisProgress.total}
-            </span>
-          )}
-        </div>
-
-        {showAnalysisSide && (
-          <>
-            <EvaluationChart analysis={analysisSource} />
-            <ReviewTimeline
-              analysis={analysisSource}
-              selectedPly={selectedTimelinePly}
-              onSelectPly={(ply) => {
-                if (reviewGame) {
-                  setReviewPly(ply);
-                  return;
-                }
-                if (analysisSource[ply - 1]) {
-                  setAnalysisPly(ply);
-                  setActiveSection("analysis");
-                }
-              }}
-            />
-          </>
-        )}
-
-        {!isFocusMode && (activeSection === "games" || activeSection === "play") && (
-          <div className="history-card">
-            <div className="history-head">
-              <h4>Parties recentes</h4>
-              <button type="button" className="ghost-btn rounded-xl px-2 py-1 text-xs" onClick={handleResetHistory} disabled={isResettingHistory}>
-                {isResettingHistory ? "Reset..." : "Reset"}
-              </button>
-            </div>
-            <div className="history-list">
-              {history.map((entry) => (
-                <button key={entry.id} type="button" className="history-item" onClick={() => handleOpenReviewGame(entry)}>
-                  <div className="history-item-head">
-                    <span
-                      className={clsx(
-                        "history-result",
-                        entry.result === "win" && "history-result-win",
-                        entry.result === "loss" && "history-result-loss",
-                        entry.result === "draw" && "history-result-draw"
-                      )}
-                    >
-                      {entry.result === "win" ? "Victoire" : entry.result === "loss" ? "Defaite" : "Nul"}
-                    </span>
-                    <span>vs bot {entry.botElo}</span>
-                  </div>
-                  <div className="history-meta">{entry.opening || "Ouverture non reconnue"}</div>
-                  <div className="history-meta">{new Date(entry.createdAt).toLocaleString("fr-FR")}</div>
-                </button>
-              ))}
-              {!history.length && <div className="history-empty">Aucune partie pour le moment.</div>}
-            </div>
-          </div>
-        )}
-
-        {!isFocusMode && (activeSection === "stats" || activeSection === "play") && (
-          <div className="stats-card">
-            <h4>Statistiques</h4>
-            <div className="stats-grid">
-              <div className="stat-card">
-                <span>Total</span>
-                <strong>{totalGames}</strong>
-              </div>
-              <div className="stat-card">
-                <span>Victoires</span>
-                <strong>{wins}</strong>
-              </div>
-              <div className="stat-card">
-                <span>Defaites</span>
-                <strong>{losses}</strong>
-              </div>
-              <div className="stat-card">
-                <span>Nuls</span>
-                <strong>{draws}</strong>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {!isFocusMode && activeSection === "settings" && (
-          <>
-            <div className="settings-card">
-              <h4>Parametres de jeu</h4>
-              <div className="settings-grid">
-                <div className="settings-row">ELO joueur: {profile?.currentElo ?? "..."}</div>
-                <button type="button" className="ghost-btn rounded-xl px-3 py-2 text-sm" onClick={handleSetInitialElo}>
-                  Definir ELO
-                </button>
-                <button type="button" className="ghost-btn rounded-xl px-3 py-2 text-sm" onClick={handleNewGame}>
-                  Restart
-                </button>
-                <button type="button" className="ghost-btn rounded-xl px-3 py-2 text-sm" onClick={handleOpenAnalysis}>
-                  Analyse
-                </button>
-                <button type="button" className="ghost-btn rounded-xl px-3 py-2 text-sm" onClick={() => setIsSoundOn((value) => !value)}>
-                  {isSoundOn ? "Son: ON" : "Son: OFF"}
-                </button>
-                <button type="button" className="ghost-btn rounded-xl px-3 py-2 text-sm" onClick={() => setIsDark((value) => !value)}>
-                  {isDark ? "Mode clair" : "Mode sombre"}
-                </button>
-              </div>
-            </div>
-
-            <div className="settings-card">
-              <h4>Compte</h4>
-              {authUser ? (
-                <div className="settings-grid">
-                  <div className="settings-row">Pseudo: {authUser.username}</div>
-                  <div className="settings-row">Email: {authUser.email}</div>
-                  <button type="button" className="ghost-btn rounded-xl px-3 py-2 text-sm" onClick={handleLogout}>
-                    Deconnexion
-                  </button>
-                </div>
-              ) : (
-                <div className="settings-grid">
-                  <div className="settings-row">Connectez-vous via le formulaire central.</div>
-                </div>
-              )}
-            </div>
-          </>
-        )}
-
-        {!isFocusMode && (
-          <div className="move-table">
-            <h4>Coups</h4>
-            <div className="move-grid">
-              {Array.from({ length: Math.ceil(displaySanMoves.length / 2) }).map((_, index) => {
-                const whiteMove = displaySanMoves[index * 2];
-                const blackMove = displaySanMoves[index * 2 + 1];
-                return (
-                  <div key={`move-row-${index}`} className="move-row">
-                    <span className="move-num">{index + 1}.</span>
-                    <span>{whiteMove ?? "-"}</span>
-                    <span>{blackMove ?? "-"}</span>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        )}
-      </aside>
+      {authUser && isPlaySection && (
+        <button
+          type="button"
+          className="ghost-btn fullscreen-global-btn"
+          onClick={() => setIsFocusMode((value) => !value)}
+          aria-label={isFocusMode ? "Quitter le plein ecran" : "Passer en plein ecran"}
+        >
+          <svg viewBox="0 0 24 24" className="menu-icon-svg" aria-hidden>
+            <path fill="currentColor" d="M7 14H5v5h5v-2H7v-3zm12 3h-3v2h5v-5h-2v3zM7 7h3V5H5v5h2V7zm12 3h2V5h-5v2h3v3z" />
+          </svg>
+        </button>
+      )}
 
       <GameEndEffects visible={showEndFx} result={gameResult} />
+
+      {bestMoveCoach && (
+        <div className="coach-popup-backdrop" onClick={() => setBestMoveCoach(null)} role="presentation">
+          <div className="coach-popup panel" role="dialog" aria-modal="true" aria-label="Explication du meilleur coup" onClick={(event) => event.stopPropagation()}>
+            <div className="coach-popup-head">
+              <h3>Pourquoi ce meilleur coup ?</h3>
+              <button type="button" className="ghost-btn rounded-lg px-2 py-1 text-xs" onClick={() => setBestMoveCoach(null)}>
+                Fermer
+              </button>
+            </div>
+            <div className="coach-popup-body">
+              <p className="coach-popup-best">
+                Coup #{bestMoveCoach.ply}: <strong>{bestMoveCoach.bestMove}</strong>
+              </p>
+              <p className="coach-popup-reason">{bestMoveCoach.reason}</p>
+            </div>
+          </div>
+        </div>
+      )}
 
       <PostGameInsightsModal
         open={showInsights}
         result={gameResult}
-        analysis={analysisSource}
+        analysis={scopedAnalysis}
         analysisProgress={analysisProgress}
         summary={analysisSummary}
         view={insightsView}
@@ -1359,3 +1687,4 @@ export function ChessApp() {
     </main>
   );
 }
+

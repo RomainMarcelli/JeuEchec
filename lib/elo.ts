@@ -12,5 +12,5 @@ export function computeEloDelta(result: GameResult): number {
 }
 
 export function applyEloResult(current: number, result: GameResult): number {
-  return Math.max(100, current + computeEloDelta(result));
+  return Math.max(600, current + computeEloDelta(result));
 }
