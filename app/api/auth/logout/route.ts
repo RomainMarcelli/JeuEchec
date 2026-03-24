@@ -6,7 +6,7 @@ export const runtime = "nodejs";
 export async function POST(request: NextRequest) {
   const token = getSessionTokenFromRequest(request);
   if (token) {
-    destroySession(token);
+    await destroySession(token);
   }
 
   const response = NextResponse.json({ ok: true });

@@ -16,7 +16,19 @@ export function createDbSandbox(): DbSandbox {
     dbPath,
     cleanup: () => {
       delete process.env.ECHEC_DB_PATH;
-      rmSync(dir, { recursive: true, force: true });
+      // Windows can keep short-lived file handles on sqlite files after test teardown.
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        try {
+          rmSync(dir, { recursive: true, force: true });
+          break;
+        } catch (error) {
+          const maybe = error as NodeJS.ErrnoException;
+          const retryable = maybe.code === "ENOTEMPTY" || maybe.code === "EBUSY" || maybe.code === "EPERM";
+          if (!retryable || attempt === 4) {
+            throw error;
+          }
+        }
+      }
     }
   };
 }

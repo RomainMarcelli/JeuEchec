@@ -37,6 +37,7 @@ describe("lib/chess/classification", () => {
     expect(classifyMove({ ...base, delta: 120 })).toBe("inaccuracy");
     expect(classifyMove({ ...base, delta: 250 })).toBe("mistake");
     expect(classifyMove({ ...base, delta: 500 })).toBe("blunder");
+    expect(classifyMove({ ...base, delta: 650 })).toBe("miss");
     expect(classifyMove({ ...base, delta: 5, isBestMove: true })).toBe("best");
   });
 
@@ -48,5 +49,6 @@ describe("lib/chess/classification", () => {
     expect(qualityLabel("mistake")).toBe("Erreur");
     expect(qualityLabel("blunder")).toBe("Gaffe");
     expect(qualityLabel("brilliant")).toBe("Brillant");
+    expect(qualityLabel("miss")).toBe("Rate");
   });
 });

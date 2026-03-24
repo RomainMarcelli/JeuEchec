@@ -1,6 +1,6 @@
 import { randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
-import { db, ensureSchema } from "@/lib/db";
+import { execute, queryOne } from "@/lib/db";
 import { AuthUser } from "@/lib/types";
 
 export const SESSION_COOKIE_NAME = "echec_session";
@@ -34,31 +34,30 @@ export function verifyPassword(password: string, passwordHash: string, passwordS
   return timingSafeEqual(calculated, expected);
 }
 
-export function createSession(userId: number): string {
-  ensureSchema();
+export async function createSession(userId: number): Promise<string> {
   const token = `${randomBytes(18).toString("hex")}.${randomBytes(18).toString("hex")}`;
   const now = new Date();
   const expires = new Date(now);
   expires.setDate(expires.getDate() + SESSION_DURATION_DAYS);
 
-  db.prepare(
+  await execute(
     `
       INSERT INTO sessions (token, userId, expiresAt, createdAt)
       VALUES (@token, @userId, @expiresAt, @createdAt)
-    `
-  ).run({
-    token,
-    userId,
-    expiresAt: expires.toISOString(),
-    createdAt: now.toISOString()
-  });
+    `,
+    {
+      token,
+      userId,
+      expiresAt: expires.toISOString(),
+      createdAt: now.toISOString()
+    }
+  );
 
   return token;
 }
 
-export function destroySession(token: string): void {
-  ensureSchema();
-  db.prepare("DELETE FROM sessions WHERE token = @token").run({ token });
+export async function destroySession(token: string): Promise<void> {
+  await execute("DELETE FROM sessions WHERE token = @token", { token });
 }
 
 export function setSessionCookie(response: NextResponse, token: string): void {
@@ -89,77 +88,81 @@ export function getSessionTokenFromRequest(request: NextRequest): string | null 
   return request.cookies.get(SESSION_COOKIE_NAME)?.value ?? null;
 }
 
-export function getSessionUser(request: NextRequest): AuthUser | null {
-  ensureSchema();
+export async function getSessionUser(request: NextRequest): Promise<AuthUser | null> {
   const token = getSessionTokenFromRequest(request);
   if (!token) {
     return null;
   }
 
   const nowIso = new Date().toISOString();
-  const session = db
-    .prepare("SELECT token, userId, expiresAt FROM sessions WHERE token = @token")
-    .get({ token }) as SessionRow | undefined;
+  const session = await queryOne<SessionRow>("SELECT token, userId, expiresAt FROM sessions WHERE token = @token", { token });
 
   if (!session) {
     return null;
   }
 
   if (session.expiresAt <= nowIso) {
-    destroySession(token);
+    await destroySession(token);
     return null;
   }
 
-  const user = db
-    .prepare("SELECT id, username, email FROM users WHERE id = @id")
-    .get({ id: session.userId }) as AuthUser | undefined;
-
+  const user = await queryOne<AuthUser>("SELECT id, username, email FROM users WHERE id = @id", { id: session.userId });
   return user ?? null;
 }
 
-export function getUserByEmail(email: string): AuthUser & { passwordHash: string; passwordSalt: string } | null {
-  ensureSchema();
-  const row = db
-    .prepare("SELECT id, username, email, passwordHash, passwordSalt FROM users WHERE email = @email")
-    .get({ email: normalizeEmail(email) }) as (AuthUser & { passwordHash: string; passwordSalt: string }) | undefined;
+export async function getUserByEmail(email: string): Promise<(AuthUser & { passwordHash: string; passwordSalt: string }) | null> {
+  const row = await queryOne<AuthUser & { passwordHash: string; passwordSalt: string }>(
+    "SELECT id, username, email, passwordHash, passwordSalt FROM users WHERE email = @email",
+    {
+      email: normalizeEmail(email)
+    }
+  );
 
   return row ?? null;
 }
 
-export function createUser(params: { username: string; email: string; password: string }): AuthUser {
-  ensureSchema();
+export async function createUser(params: { username: string; email: string; password: string }): Promise<AuthUser> {
   const now = new Date().toISOString();
   const normalizedEmail = normalizeEmail(params.email);
   const { passwordHash, passwordSalt } = hashPassword(params.password);
 
-  const result = db
-    .prepare(
-      `
-        INSERT INTO users (username, email, passwordHash, passwordSalt, createdAt, updatedAt)
-        VALUES (@username, @email, @passwordHash, @passwordSalt, @createdAt, @updatedAt)
-      `
-    )
-    .run({
+  const created = await execute(
+    `
+      INSERT INTO users (username, email, passwordHash, passwordSalt, createdAt, updatedAt)
+      VALUES (@username, @email, @passwordHash, @passwordSalt, @createdAt, @updatedAt)
+    `,
+    {
       username: params.username.trim(),
       email: normalizedEmail,
       passwordHash,
       passwordSalt,
       createdAt: now,
       updatedAt: now
-    });
+    }
+  );
 
-  const userId = Number(result.lastInsertRowid);
+  let userId = created.lastInsertRowid;
 
-  db.prepare(
+  if (!userId) {
+    const user = await queryOne<{ id: number }>("SELECT id FROM users WHERE email = @email", { email: normalizedEmail });
+    userId = user?.id ?? 0;
+  }
+
+  if (!userId) {
+    throw new Error("Impossible de recuperer l'identifiant utilisateur.");
+  }
+
+  await execute(
     `
       INSERT INTO user_profiles (userId, initialElo, currentElo, createdAt, updatedAt)
       VALUES (@userId, 600, 600, @createdAt, @updatedAt)
-    `
-  ).run({
-    userId,
-    createdAt: now,
-    updatedAt: now
-  });
+    `,
+    {
+      userId,
+      createdAt: now,
+      updatedAt: now
+    }
+  );
 
   return {
     id: userId,

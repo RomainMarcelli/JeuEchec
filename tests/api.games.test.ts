@@ -50,7 +50,7 @@ describe("API /api/games", () => {
     return (async () => {
       try {
         const dbModule = await import("@/lib/db");
-        dbModule.closeDatabasesForTests();
+        await dbModule.closeDatabasesForTests();
       } catch {
         // no-op
       } finally {
@@ -140,5 +140,59 @@ describe("API /api/games", () => {
     const afterDeleteResponse = await route.GET(getRequest);
     const afterDeleteGames = (await afterDeleteResponse.json()) as unknown[];
     expect(afterDeleteGames).toHaveLength(0);
+  });
+
+  it("reste robuste quand un historique contient du JSON invalide", async () => {
+    const route = await import("@/app/api/games/route");
+    const dbModule = await import("@/lib/db");
+    const cookie = await createAuthCookie();
+
+    const meRequest = new NextRequest(
+      new Request("http://localhost/api/auth/me", {
+        headers: { cookie }
+      })
+    );
+    const meRoute = await import("@/app/api/auth/me/route");
+    const meResponse = await meRoute.GET(meRequest);
+    const meBody = (await meResponse.json()) as { user: { id: number } };
+    expect(meResponse.status).toBe(200);
+
+    await dbModule.execute(
+      `
+        INSERT INTO user_games (
+          userId, createdAt, result, playerColor, botElo, opening, pgn, moves, analysis, eloBefore, eloAfter, timeControl
+        ) VALUES (
+          @userId, @createdAt, @result, @playerColor, @botElo, @opening, @pgn, @moves, @analysis, @eloBefore, @eloAfter, @timeControl
+        )
+      `,
+      {
+        userId: meBody.user.id,
+        createdAt: new Date().toISOString(),
+        result: "draw",
+        playerColor: "white",
+        botElo: 600,
+        opening: null,
+        pgn: "1. e4 e5",
+        moves: "not-json",
+        analysis: "not-json",
+        eloBefore: 600,
+        eloAfter: 601,
+        timeControl: "not-json"
+      }
+    );
+
+    const getRequest = new NextRequest(
+      new Request("http://localhost/api/games", {
+        headers: { cookie }
+      })
+    );
+    const getResponse = await route.GET(getRequest);
+    const games = (await getResponse.json()) as Array<{ moves: string[]; analysis: MoveAnalysis[]; timeControl: unknown }>;
+
+    expect(getResponse.status).toBe(200);
+    expect(games).toHaveLength(1);
+    expect(games[0].moves).toEqual([]);
+    expect(games[0].analysis).toEqual([]);
+    expect(games[0].timeControl).toBeNull();
   });
 });

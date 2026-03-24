@@ -63,7 +63,7 @@ const menuItems: MenuItem[] = [
   },
   {
     key: "settings",
-    label: "Parametres",
+    label: "Paramettre de jeu",
     icon: (
       <svg viewBox="0 0 24 24" aria-hidden className="menu-icon-svg">
         <path d="M19.4 13a7.9 7.9 0 0 0 .1-1 7.9 7.9 0 0 0-.1-1l2.1-1.6-2-3.5-2.5 1a7.9 7.9 0 0 0-1.7-1L13 2h-4l-.6 2.9a7.9 7.9 0 0 0-1.7 1l-2.5-1-2 3.5L4.3 11a7.9 7.9 0 0 0-.1 1 7.9 7.9 0 0 0 .1 1L2.2 14.6l2 3.5 2.5-1a7.9 7.9 0 0 0 1.7 1L9 22h4l.6-2.9a7.9 7.9 0 0 0 1.7-1l2.5 1 2-3.5-2.1-1.6zM11 15a3 3 0 1 1 0-6 3 3 0 0 1 0 6z" fill="currentColor" />

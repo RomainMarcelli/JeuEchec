@@ -32,7 +32,7 @@ describe("API /api/profile", () => {
     return (async () => {
       try {
         const dbModule = await import("@/lib/db");
-        dbModule.closeDatabasesForTests();
+        await dbModule.closeDatabasesForTests();
       } catch {
         // no-op
       } finally {

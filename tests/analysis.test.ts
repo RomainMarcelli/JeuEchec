@@ -1,10 +1,13 @@
 import { Chess } from "chess.js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { stockfishClient } from "@/lib/stockfish/client";
+import { analysisStockfishClient } from "@/lib/stockfish/client";
 import { analyzeGame, explainMoveInSimpleLanguage, summarizeAnalysis } from "@/lib/chess/analysis";
 import { MoveAnalysis } from "@/lib/types";
 
 vi.mock("@/lib/stockfish/client", () => ({
+  analysisStockfishClient: {
+    analyzePosition: vi.fn()
+  },
   stockfishClient: {
     analyzePosition: vi.fn()
   }
@@ -46,11 +49,11 @@ describe("lib/chess/analysis", () => {
       fenAfter: ""
     };
 
-    expect(explainMoveInSimpleLanguage(row)).toContain("gaffe");
+    expect(explainMoveInSimpleLanguage(row)).toMatch(/gaffe/i);
   });
 
   it("analyse les coups en comparant best move et coup joue", async () => {
-    const analyzeMock = vi.mocked(stockfishClient.analyzePosition);
+    const analyzeMock = vi.mocked(analysisStockfishClient.analyzePosition);
     analyzeMock
       .mockResolvedValueOnce({ bestMove: "e2e4", scoreCp: 20, mate: null, pv: ["e2e4", "e7e5"] })
       .mockResolvedValueOnce({ bestMove: "", scoreCp: -15, mate: null, pv: [] })

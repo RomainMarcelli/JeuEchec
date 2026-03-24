@@ -18,6 +18,16 @@ interface ActiveJobState {
   latestPv: string[];
 }
 
+interface CacheEntry {
+  expiresAt: number;
+  value: EngineResult;
+}
+
+interface StockfishClientOptions {
+  name: string;
+  cacheTtlMs: number;
+}
+
 function extractLine(payload: unknown): string {
   if (typeof payload === "string") {
     return payload;
@@ -62,14 +72,30 @@ function parseInfoLine(line: string): { scoreCp: number; mate: number | null; pv
   };
 }
 
+function buildCacheKey(request: EngineRequest): string {
+  const safe = {
+    fen: request.fen,
+    depth: request.depth ?? 12,
+    movetime: request.movetime ?? 350,
+    multipv: request.multipv ?? 1,
+    skillLevel: request.skillLevel ?? 15,
+    elo: request.elo ?? 0
+  };
+  return JSON.stringify(safe);
+}
+
 class StockfishClient {
   private worker: Worker | null = null;
   private readonly queue: QueuedJob[] = [];
   private active: ActiveJobState | null = null;
   private jobResolvers = new Map<string, { resolve: (value: EngineResult) => void; reject: (reason: unknown) => void }>();
+  private readonly cache = new Map<string, CacheEntry>();
+  private warmupStarted = false;
 
   private readonly workerPath = process.env.NEXT_PUBLIC_STOCKFISH_WORKER_PATH ?? "/stockfish/stockfish.js";
   private readonly wasmPath = process.env.NEXT_PUBLIC_STOCKFISH_WASM_PATH ?? "/stockfish/stockfish.wasm";
+
+  constructor(private readonly options: StockfishClientOptions) {}
 
   private sendCommand(command: string): void {
     const worker = this.getWorker();
@@ -111,7 +137,7 @@ class StockfishClient {
         pv: activeJob.latestPv
       });
       if (ENGINE_DEBUG) {
-        console.info("[SF] bestmove", {
+        console.info(`[SF:${this.options.name}] bestmove`, {
           id: activeJob.id,
           bestMove,
           scoreCp: activeJob.latestScoreCp,
@@ -137,7 +163,7 @@ class StockfishClient {
       resolver.reject(error);
     }
     if (ENGINE_DEBUG) {
-      console.warn("[SF] job rejected", {
+      console.warn(`[SF:${this.options.name}] job rejected`, {
         id: activeJob.id,
         error: error instanceof Error ? error.message : String(error)
       });
@@ -147,7 +173,7 @@ class StockfishClient {
 
   private configureAndStartJob(job: QueuedJob): void {
     const depth = Math.max(6, Math.min(24, job.request.depth ?? 12));
-    const movetime = Math.max(80, Math.min(2500, job.request.movetime ?? 350));
+    const movetime = Math.max(60, Math.min(2500, job.request.movetime ?? 350));
     const multipv = Math.max(1, Math.min(3, job.request.multipv ?? 1));
     const skill = Math.max(0, Math.min(20, job.request.skillLevel ?? 15));
 
@@ -163,7 +189,7 @@ class StockfishClient {
       latestPv: []
     };
     if (ENGINE_DEBUG) {
-      console.info("[SF] job start", {
+      console.info(`[SF:${this.options.name}] job start`, {
         id: job.id,
         depth,
         movetime,
@@ -226,11 +252,63 @@ class StockfishClient {
     return worker;
   }
 
+  prewarm(): void {
+    if (typeof window === "undefined" || this.warmupStarted) {
+      return;
+    }
+    this.warmupStarted = true;
+    try {
+      this.getWorker();
+      this.sendCommand("uci");
+      this.sendCommand("isready");
+      if (ENGINE_DEBUG) {
+        console.info(`[SF:${this.options.name}] prewarm done`);
+      }
+    } catch {
+      // Keep app usable even if prewarm fails.
+    }
+  }
+
+  private getCached(request: EngineRequest): EngineResult | null {
+    const key = buildCacheKey(request);
+    const entry = this.cache.get(key);
+    if (!entry) {
+      return null;
+    }
+    if (entry.expiresAt < Date.now()) {
+      this.cache.delete(key);
+      return null;
+    }
+    return entry.value;
+  }
+
+  private setCached(request: EngineRequest, value: EngineResult): void {
+    const key = buildCacheKey(request);
+    this.cache.set(key, {
+      expiresAt: Date.now() + this.options.cacheTtlMs,
+      value
+    });
+
+    if (this.cache.size > 500) {
+      const oldest = this.cache.keys().next();
+      if (!oldest.done) {
+        this.cache.delete(oldest.value);
+      }
+    }
+  }
+
   async analyzePosition(request: EngineRequest): Promise<EngineResult> {
+    this.prewarm();
+
+    const cached = this.getCached(request);
+    if (cached) {
+      return cached;
+    }
+
     this.getWorker();
     const id = crypto.randomUUID();
 
-    return new Promise<EngineResult>((resolve, reject) => {
+    const result = await new Promise<EngineResult>((resolve, reject) => {
       const job: QueuedJob = {
         id,
         request,
@@ -241,6 +319,13 @@ class StockfishClient {
       this.jobResolvers.set(id, { resolve, reject });
       this.processQueue();
     });
+
+    this.setCached(request, result);
+    return result;
+  }
+
+  clearCache(): void {
+    this.cache.clear();
   }
 
   stopCurrentSearch(): void {
@@ -250,7 +335,7 @@ class StockfishClient {
     try {
       this.worker.postMessage("stop");
       if (ENGINE_DEBUG) {
-        console.info("[SF] stop command sent");
+        console.info(`[SF:${this.options.name}] stop command sent`);
       }
     } catch {
       // noop
@@ -271,8 +356,20 @@ class StockfishClient {
       resolver.reject(new Error("Stockfish client disposed."));
       this.jobResolvers.delete(id);
     }
+    this.cache.clear();
     this.queue.length = 0;
   }
 }
 
-export const stockfishClient = new StockfishClient();
+export const liveEvalStockfishClient = new StockfishClient({
+  name: "live",
+  cacheTtlMs: 2_500
+});
+
+export const analysisStockfishClient = new StockfishClient({
+  name: "analysis",
+  cacheTtlMs: 60_000
+});
+
+// Backward-compatible export used by existing modules.
+export const stockfishClient = analysisStockfishClient;

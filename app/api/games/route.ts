@@ -1,8 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getSessionUser } from "@/lib/auth";
-import { db, ensureSchema } from "@/lib/db";
+import { execute, queryAll, queryOne } from "@/lib/db";
 import { applyEloResult } from "@/lib/elo";
-import { GameResult, MoveAnalysis } from "@/lib/types";
+import { GameResult, MoveAnalysis, TimeControl } from "@/lib/types";
 
 export const runtime = "nodejs";
 
@@ -14,63 +14,66 @@ interface SaveGamePayload {
   pgn: string;
   moves: string[];
   analysis: MoveAnalysis[];
+  timeControl?: TimeControl;
+}
+
+function parseJsonOrFallback<T>(value: string | null | undefined, fallback: T): T {
+  if (!value) {
+    return fallback;
+  }
+  try {
+    return JSON.parse(value) as T;
+  } catch {
+    return fallback;
+  }
 }
 
 // Ensure each authenticated user owns a persistent profile row before saving games.
-function getOrCreateProfile(userId: number) {
-  ensureSchema();
-
-  const existing = db
-    .prepare("SELECT id, initialElo, currentElo FROM user_profiles WHERE userId = @userId")
-    .get({ userId }) as { id: number; initialElo: number; currentElo: number } | undefined;
+async function getOrCreateProfile(userId: number) {
+  const existing = await queryOne<{ id: number; initialElo: number; currentElo: number }>(
+    "SELECT id, initialElo, currentElo FROM user_profiles WHERE userId = @userId",
+    { userId }
+  );
 
   if (existing) {
     return existing;
   }
 
   const now = new Date().toISOString();
-  const insert = db
-    .prepare(
-      `
+  await execute(
+    `
       INSERT INTO user_profiles (userId, initialElo, currentElo, createdAt, updatedAt)
       VALUES (@userId, @initialElo, @currentElo, @createdAt, @updatedAt)
-    `
-    )
-    .run({
+    `,
+    {
       userId,
       initialElo: 600,
       currentElo: 600,
       createdAt: now,
       updatedAt: now
-    });
+    }
+  );
 
-  return {
-    id: Number(insert.lastInsertRowid),
-    initialElo: 600,
-    currentElo: 600
-  };
+  const created = await queryOne<{ id: number; initialElo: number; currentElo: number }>(
+    "SELECT id, initialElo, currentElo FROM user_profiles WHERE userId = @userId",
+    { userId }
+  );
+
+  if (!created) {
+    throw new Error("Impossible de creer le profil utilisateur.");
+  }
+
+  return created;
 }
 
 export async function GET(request: NextRequest) {
   try {
-    const user = getSessionUser(request);
+    const user = await getSessionUser(request);
     if (!user) {
       return NextResponse.json({ message: "Non authentifie." }, { status: 401 });
     }
 
-    ensureSchema();
-
-    const games = db
-      .prepare(
-        `
-          SELECT id, createdAt, result, playerColor, botElo, opening, pgn, moves, analysis, eloBefore, eloAfter
-          FROM user_games
-          WHERE userId = @userId
-          ORDER BY datetime(createdAt) DESC
-          LIMIT 40
-        `
-      )
-      .all({ userId: user.id }) as Array<{
+    const games = await queryAll<{
       id: number;
       createdAt: string;
       result: GameResult;
@@ -82,12 +85,23 @@ export async function GET(request: NextRequest) {
       analysis: string;
       eloBefore: number;
       eloAfter: number;
-    }>;
+      timeControl: string | null;
+    }>(
+      `
+        SELECT id, createdAt, result, playerColor, botElo, opening, pgn, moves, analysis, eloBefore, eloAfter, timeControl
+        FROM user_games
+        WHERE userId = @userId
+        ORDER BY createdAt DESC
+        LIMIT 40
+      `,
+      { userId: user.id }
+    );
 
     const normalized = games.map((game) => ({
       ...game,
-      moves: JSON.parse(game.moves),
-      analysis: JSON.parse(game.analysis)
+      moves: parseJsonOrFallback<string[]>(game.moves, []),
+      analysis: parseJsonOrFallback<MoveAnalysis[]>(game.analysis, []),
+      timeControl: parseJsonOrFallback<TimeControl | null>(game.timeControl, null)
     }));
 
     return NextResponse.json(normalized);
@@ -104,61 +118,51 @@ export async function GET(request: NextRequest) {
 
 export async function POST(request: NextRequest) {
   try {
-    const user = getSessionUser(request);
+    const user = await getSessionUser(request);
     if (!user) {
       return NextResponse.json({ message: "Non authentifie." }, { status: 401 });
     }
-
-    ensureSchema();
 
     const body = (await request.json()) as SaveGamePayload;
     if (!body.result || !body.pgn) {
       return NextResponse.json({ message: "Payload invalide." }, { status: 400 });
     }
 
-    const profile = getOrCreateProfile(user.id);
+    const profile = await getOrCreateProfile(user.id);
     const eloBefore = profile.currentElo;
     const eloAfter = applyEloResult(eloBefore, body.result);
     const now = new Date().toISOString();
 
-    const insert = db.prepare(
+    await execute(
       `
         INSERT INTO user_games (
-          userId, createdAt, result, playerColor, botElo, opening, pgn, moves, analysis, eloBefore, eloAfter
+          userId, createdAt, result, playerColor, botElo, opening, pgn, moves, analysis, eloBefore, eloAfter, timeControl
         )
-        VALUES (@userId, @createdAt, @result, @playerColor, @botElo, @opening, @pgn, @moves, @analysis, @eloBefore, @eloAfter)
-      `
+        VALUES (@userId, @createdAt, @result, @playerColor, @botElo, @opening, @pgn, @moves, @analysis, @eloBefore, @eloAfter, @timeControl)
+      `,
+      {
+        userId: user.id,
+        createdAt: now,
+        result: body.result,
+        playerColor: body.playerColor ?? "white",
+        botElo: eloBefore,
+        opening: body.opening ?? null,
+        pgn: body.pgn,
+        moves: JSON.stringify(body.moves ?? []),
+        analysis: JSON.stringify(body.analysis ?? []),
+        eloBefore,
+        eloAfter,
+        timeControl: body.timeControl ? JSON.stringify(body.timeControl) : null
+      }
     );
 
-    const insertResult = insert.run({
-      userId: user.id,
-      createdAt: now,
-      result: body.result,
-      playerColor: body.playerColor ?? "white",
-      botElo: eloBefore,
-      opening: body.opening ?? null,
-      pgn: body.pgn,
-      moves: JSON.stringify(body.moves ?? []),
-      analysis: JSON.stringify(body.analysis ?? []),
-      eloBefore,
-      eloAfter
-    });
-
-    db.prepare("UPDATE user_profiles SET currentElo = @currentElo, updatedAt = @updatedAt WHERE userId = @userId").run({
+    await execute("UPDATE user_profiles SET currentElo = @currentElo, updatedAt = @updatedAt WHERE userId = @userId", {
       userId: user.id,
       currentElo: eloAfter,
       updatedAt: now
     });
 
-    const game = db
-      .prepare(
-        `
-          SELECT id, createdAt, result, playerColor, botElo, opening, pgn, moves, analysis, eloBefore, eloAfter
-          FROM user_games
-          WHERE id = @id AND userId = @userId
-        `
-      )
-      .get({ id: insertResult.lastInsertRowid, userId: user.id }) as {
+    const game = await queryOne<{
       id: number;
       createdAt: string;
       result: GameResult;
@@ -170,21 +174,34 @@ export async function POST(request: NextRequest) {
       analysis: string;
       eloBefore: number;
       eloAfter: number;
-    };
+      timeControl: string | null;
+    }>(
+      `
+        SELECT id, createdAt, result, playerColor, botElo, opening, pgn, moves, analysis, eloBefore, eloAfter, timeControl
+        FROM user_games
+        WHERE userId = @userId
+        ORDER BY createdAt DESC, id DESC
+        LIMIT 1
+      `,
+      { userId: user.id }
+    );
 
-    const updatedProfile = db
-      .prepare("SELECT id, initialElo, currentElo FROM user_profiles WHERE userId = @userId")
-      .get({ userId: user.id }) as {
+    const updatedProfile = await queryOne<{
       id: number;
       initialElo: number;
       currentElo: number;
-    };
+    }>("SELECT id, initialElo, currentElo FROM user_profiles WHERE userId = @userId", { userId: user.id });
+
+    if (!game || !updatedProfile) {
+      throw new Error("Impossible de recuperer les donnees de partie sauvegardee.");
+    }
 
     return NextResponse.json({
       game: {
         ...game,
-        moves: JSON.parse(game.moves),
-        analysis: JSON.parse(game.analysis)
+        moves: parseJsonOrFallback<string[]>(game.moves, []),
+        analysis: parseJsonOrFallback<MoveAnalysis[]>(game.analysis, []),
+        timeControl: parseJsonOrFallback<TimeControl | null>(game.timeControl, null)
       },
       profile: updatedProfile
     });
@@ -201,15 +218,13 @@ export async function POST(request: NextRequest) {
 
 export async function DELETE(request: NextRequest) {
   try {
-    const user = getSessionUser(request);
+    const user = await getSessionUser(request);
     if (!user) {
       return NextResponse.json({ message: "Non authentifie." }, { status: 401 });
     }
 
-    ensureSchema();
-
-    const deleted = db.prepare("DELETE FROM user_games WHERE userId = @userId").run({ userId: user.id }).changes;
-    return NextResponse.json({ ok: true, deleted });
+    const deleted = await execute("DELETE FROM user_games WHERE userId = @userId", { userId: user.id });
+    return NextResponse.json({ ok: true, deleted: deleted.changes });
   } catch (error) {
     return NextResponse.json(
       {

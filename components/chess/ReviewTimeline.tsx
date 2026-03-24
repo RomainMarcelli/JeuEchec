@@ -3,7 +3,7 @@
 import { useEffect, useRef } from "react";
 import clsx from "clsx";
 import { explainMoveInSimpleLanguage, formatBestMoveUci } from "@/lib/chess/analysis";
-import { qualityPresentation } from "@/lib/chess/classification";
+import { qualityPresentation, tacticalThemeIcon, tacticalThemeLabel } from "@/lib/chess/classification";
 import { MoveAnalysis } from "@/lib/types";
 
 interface ReviewTimelineProps {
@@ -62,6 +62,16 @@ export function ReviewTimeline({ analysis, selectedPly, onSelectPly, onShowBestM
                   Voir le meilleur coup
                 </button>
                 <div className="timeline-explain">{explainMoveInSimpleLanguage(row)}</div>
+                {Boolean(row.themes?.length) && (
+                  <div className="timeline-themes">
+                    {row.themes?.map((theme) => (
+                      <span key={`${row.ply}-${theme}`} className="timeline-theme-chip">
+                        <span>{tacticalThemeIcon(theme)}</span>
+                        <span>{tacticalThemeLabel(theme)}</span>
+                      </span>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
           </article>

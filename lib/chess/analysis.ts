@@ -1,7 +1,7 @@
-import { Chess, Move } from "chess.js";
-import { stockfishClient } from "@/lib/stockfish/client";
-import { classifyMove, normalizeEval, qualityLabel } from "@/lib/chess/classification";
-import { MoveAnalysis } from "@/lib/types";
+import { Chess, Move, Square } from "chess.js";
+import { analysisStockfishClient } from "@/lib/stockfish/client";
+import { classifyMove, isSevereMistake, qualityLabel, tacticalThemeLabel } from "@/lib/chess/classification";
+import { GamePhase, MoveAnalysis, TacticalTheme } from "@/lib/types";
 
 // Configuration contract for post-game analysis.
 interface AnalyzeGameParams {
@@ -9,6 +9,33 @@ interface AnalyzeGameParams {
   depth?: number;
   movetime?: number;
   onProgress?: (done: number, total: number) => void;
+}
+
+interface AnalyzeGameStagedParams {
+  moves: Move[];
+  quickDepth?: number;
+  quickMovetime?: number;
+  deepDepth?: number;
+  deepMovetime?: number;
+  onProgress?: (done: number, total: number) => void;
+  onStage?: (stage: "quick" | "deep", rows: MoveAnalysis[]) => void;
+}
+
+interface AnalyzeMoveInput {
+  move: Move;
+  index: number;
+  fenBefore: string;
+  fenAfter: string;
+  side: "w" | "b";
+  depth: number;
+  movetime: number;
+}
+
+interface ThreatInfo {
+  description: string;
+  kind: "mate" | "capture" | "check" | "initiative";
+  san?: string;
+  captured?: string;
 }
 
 function toUci(move: Move): string {
@@ -57,103 +84,216 @@ function parseUci(uci: string): UciMove | null {
   };
 }
 
+function normalizeEval(scoreCp: number, mate: number | null): number {
+  if (mate === null) {
+    return scoreCp;
+  }
+  const sign = mate > 0 ? 1 : -1;
+  return sign * (10000 - Math.min(Math.abs(mate), 50) * 100);
+}
+
 function buildSuggestion(bestMoveUci: string, pv: string[]): string {
   if (!bestMoveUci) {
     return "Aucune suggestion disponible.";
   }
   const line = pv.slice(0, 5).join(" ");
   if (!line) {
-    return `Considerer ${bestMoveUci} dans cette position.`;
+    return `Considere ${bestMoveUci} dans cette position.`;
   }
   return `Ligne recommandee: ${line}`;
 }
 
-export async function analyzeGame({ moves, depth = 14, movetime = 260, onProgress }: AnalyzeGameParams): Promise<MoveAnalysis[]> {
-  const analysis: MoveAnalysis[] = [];
-  const replay = new Chess();
+function gamePhaseFromFen(fen: string, ply: number): GamePhase {
+  const board = fen.split(" ")[0] ?? "";
+  const pieces = board.replace(/\//g, "").replace(/[1-8]/g, "");
+  const nonPawnMaterial = [...pieces].filter((piece) => /[nbrqNBRQ]/.test(piece)).length;
 
-  for (let i = 0; i < moves.length; i += 1) {
-    const move = moves[i];
-    const side = replay.turn();
-    const fenBefore = replay.fen();
-
-    const best = await stockfishClient.analyzePosition({
-      fen: fenBefore,
-      depth,
-      movetime,
-      multipv: 1,
-      skillLevel: 20
-    });
-
-    replay.move({
-      from: move.from,
-      to: move.to,
-      promotion: move.promotion
-    });
-
-    const fenAfter = replay.fen();
-    const playedEvalRaw = await stockfishClient.analyzePosition({
-      fen: fenAfter,
-      depth: Math.max(10, depth - 2),
-      movetime: Math.max(160, movetime - 60),
-      multipv: 1,
-      skillLevel: 20
-    });
-
-    const bestEval = normalizeEval(best.scoreCp, best.mate);
-    const playedEval = -normalizeEval(playedEvalRaw.scoreCp, playedEvalRaw.mate);
-    const delta = Math.max(0, bestEval - playedEval);
-    const moveUci = toUci(move);
-    const quality = classifyMove({
-      delta,
-      isBestMove: moveUci === best.bestMove,
-      bestEval,
-      playedEval,
-      side,
-      fenBefore,
-      fenAfter
-    });
-
-    analysis.push({
-      ply: i + 1,
-      side,
-      moveSan: move.san,
-      moveUci,
-      bestMoveUci: best.bestMove,
-      quality,
-      bestEval,
-      playedEval,
-      evalWhite: asWhitePerspective(playedEval, side),
-      delta,
-      pv: best.pv,
-      suggestion: buildSuggestion(best.bestMove, best.pv),
-      fenBefore,
-      fenAfter
-    });
-
-    onProgress?.(i + 1, moves.length);
+  if (nonPawnMaterial <= 8) {
+    return "endgame";
   }
-
-  return analysis;
+  if (ply <= 20) {
+    return "opening";
+  }
+  return "middlegame";
 }
 
-export function summarizeAnalysis(analysis: MoveAnalysis[]): Record<string, number> {
-  return analysis.reduce<Record<string, number>>((acc, move) => {
-    const key = qualityLabel(move.quality);
-    acc[key] = (acc[key] ?? 0) + 1;
-    return acc;
-  }, {});
+function pieceValue(piece?: string | null): number {
+  if (!piece) {
+    return 0;
+  }
+  return PIECE_VALUE[piece] ?? 0;
 }
 
-export function formatBestMoveUci(bestMoveUci: string): string {
-  if (!bestMoveUci || bestMoveUci.length < 4) {
-    return "n/a";
+function createMoverView(fenAfter: string, side: "w" | "b"): Chess | null {
+  const parts = fenAfter.split(" ");
+  if (parts.length < 2) {
+    return null;
   }
-  const from = bestMoveUci.slice(0, 2);
-  const to = bestMoveUci.slice(2, 4);
-  const promotion = bestMoveUci[4];
-  const promotionText = promotion ? `, promotion ${promotion.toUpperCase()}` : "";
-  return `${from} -> ${to}${promotionText}`;
+  parts[1] = side;
+  try {
+    return new Chess(parts.join(" "));
+  } catch {
+    return null;
+  }
+}
+
+function lineTacticFromSquare(fenAfter: string, fromSquare: string, side: "w" | "b"): TacticalTheme[] {
+  const view = createMoverView(fenAfter, side);
+  if (!view) {
+    return [];
+  }
+  const piece = view.get(fromSquare as Square);
+  if (!piece || !["b", "r", "q"].includes(piece.type)) {
+    return [];
+  }
+
+  const directions: Array<[number, number]> = [];
+  if (piece.type === "b" || piece.type === "q") {
+    directions.push([1, 1], [1, -1], [-1, 1], [-1, -1]);
+  }
+  if (piece.type === "r" || piece.type === "q") {
+    directions.push([1, 0], [-1, 0], [0, 1], [0, -1]);
+  }
+
+  const file = fromSquare.charCodeAt(0) - 97;
+  const rank = Number(fromSquare[1]) - 1;
+  const found = new Set<TacticalTheme>();
+
+  for (const [df, dr] of directions) {
+    let f = file + df;
+    let r = rank + dr;
+    let first: { type: string; color: "w" | "b" } | null = null;
+
+    while (f >= 0 && f < 8 && r >= 0 && r < 8) {
+      const sq = `${String.fromCharCode(97 + f)}${r + 1}` as Square;
+      const cell = view.get(sq);
+      if (cell) {
+        if (!first) {
+          first = cell;
+        } else {
+          if (first.color !== side && cell.color !== side) {
+            if (cell.type === "k") {
+              found.add("pin");
+            } else if (pieceValue(cell.type) > pieceValue(first.type)) {
+              found.add("skewer");
+            }
+          }
+          break;
+        }
+      }
+      f += df;
+      r += dr;
+    }
+  }
+
+  return [...found];
+}
+
+function detectConcreteThreat(fenAfterPlayed: string): ThreatInfo | null {
+  let game: Chess;
+  try {
+    game = new Chess(fenAfterPlayed);
+  } catch {
+    return null;
+  }
+  const replies = game.moves({ verbose: true });
+
+  const mateThreat = replies.find((reply) => reply.san.includes("#"));
+  if (mateThreat) {
+    return {
+      kind: "mate",
+      description: `l'adversaire declenche une attaque gagnante avec ${mateThreat.san}`,
+      san: mateThreat.san
+    };
+  }
+
+  const strongestCapture = replies
+    .filter((reply) => Boolean(reply.captured))
+    .sort((a, b) => (pieceValue(b.captured) ?? 0) - (pieceValue(a.captured) ?? 0))[0];
+
+  if (strongestCapture?.captured) {
+    const capturedName = PIECE_NAME_FR[strongestCapture.captured] ?? "piece";
+    const capturedValue = pieceValue(strongestCapture.captured);
+
+    if (capturedValue >= 3) {
+      return {
+        kind: "capture",
+        description: `l'adversaire peut gagner ton ${capturedName} avec ${strongestCapture.san}`,
+        san: strongestCapture.san,
+        captured: strongestCapture.captured
+      };
+    }
+  }
+
+  const forcingCheck = replies.find((reply) => reply.san.includes("+"));
+  if (forcingCheck) {
+    return {
+      kind: "check",
+      description: `l'adversaire prend l'initiative par ${forcingCheck.san}`,
+      san: forcingCheck.san
+    };
+  }
+
+  if (replies.length >= 28) {
+    return {
+      kind: "initiative",
+      description: "l'adversaire gagne trop de libertes pour activer ses pieces"
+    };
+  }
+
+  return null;
+}
+
+function detectMoveThemes(fenBefore: string, fenAfter: string, moveUci: string, side: "w" | "b", delta: number): TacticalTheme[] {
+  const parsed = parseUci(moveUci);
+  if (!parsed) {
+    return [];
+  }
+
+  const themes = new Set<TacticalTheme>();
+
+  let gameAfter: Chess;
+  try {
+    gameAfter = new Chess(fenAfter);
+  } catch {
+    return [];
+  }
+
+  if (gameAfter.isCheck()) {
+    themes.add("exposed_king");
+  }
+
+  const moverView = createMoverView(fenAfter, side);
+  if (moverView) {
+    const captureOptions = moverView
+      .moves({ square: parsed.to as Square, verbose: true })
+      .filter((candidate) => Boolean(candidate.captured))
+      .sort((a, b) => pieceValue(b.captured) - pieceValue(a.captured));
+
+    if (captureOptions.filter((candidate) => pieceValue(candidate.captured) >= 3).length >= 2) {
+      themes.add("fork");
+    }
+
+    for (const lineTheme of lineTacticFromSquare(fenAfter, parsed.to, side)) {
+      themes.add(lineTheme);
+    }
+  }
+
+  const threat = detectConcreteThreat(fenAfter);
+  if (threat?.kind === "capture") {
+    themes.add("hanging_piece");
+  }
+
+  if (delta >= 260) {
+    themes.add("overload");
+  }
+
+  // Opening-phase structural mistakes usually map to overload on key defenders.
+  if (gamePhaseFromFen(fenBefore, 8) === "opening" && delta >= 160 && themes.size === 0) {
+    themes.add("overload");
+  }
+
+  return [...themes];
 }
 
 function describeMoveTheme(fenBefore: string, moveUci: string): string {
@@ -178,7 +318,7 @@ function describeMoveTheme(fenBefore: string, moveUci: string): string {
   const isCheck = game.isCheck();
   const isMate = game.isCheckmate();
   const captured = move.captured ? PIECE_NAME_FR[move.captured] ?? "piece" : null;
-  const capturedValue = move.captured ? PIECE_VALUE[move.captured] ?? 0 : 0;
+  const capturedValue = move.captured ? pieceValue(move.captured) : 0;
   const isPromotion = Boolean(move.promotion);
   const movedPiece = PIECE_NAME_FR[move.piece] ?? "piece";
   const toCenter = ["d4", "e4", "d5", "e5"].includes(move.to);
@@ -217,41 +357,213 @@ function describeMoveTheme(fenBefore: string, moveUci: string): string {
   return "ameliore la coordination de tes pieces et ton plan positionnel";
 }
 
-function detectConcreteThreat(fenAfterPlayed: string): string | null {
-  let game: Chess;
-  try {
-    game = new Chess(fenAfterPlayed);
-  } catch {
-    return null;
+function buildExplainer(move: MoveAnalysis): string {
+  const bestMoveText = move.bestMoveUci ? `Le coup recommande est ${formatBestMoveUci(move.bestMoveUci)}.` : "";
+  const threat = detectConcreteThreat(move.fenAfter);
+  const themed = move.themes?.map((theme) => tacticalThemeLabel(theme)).join(", ") ?? "";
+
+  if (move.quality === "best") {
+    return "Parfait: tu as joue le meilleur coup de la position. Tu gardes le controle du plan.";
   }
-  const replies = game.moves({ verbose: true });
-
-  const mateThreat = replies.find((reply) => reply.san.includes("#"));
-  if (mateThreat) {
-    return `l'adversaire obtient une attaque decisive (${mateThreat.san})`;
+  if (move.quality === "brilliant") {
+    return `${bestMoveText} Coup brillant: tu trouves une ressource tactique difficile et forces l'adversaire a defendre.`.trim();
   }
-
-  const strongestCapture = replies
-    .filter((reply) => Boolean(reply.captured))
-    .sort((a, b) => (PIECE_VALUE[b.captured ?? "p"] ?? 0) - (PIECE_VALUE[a.captured ?? "p"] ?? 0))[0];
-
-  if (strongestCapture?.captured) {
-    const capturedName = PIECE_NAME_FR[strongestCapture.captured] ?? "piece";
-    const capturedValue = PIECE_VALUE[strongestCapture.captured] ?? 0;
-    if (capturedValue >= 5) {
-      return `l'adversaire peut gagner ta ${capturedName} immediatement (${strongestCapture.san})`;
+  if (move.quality === "excellent") {
+    return `${bestMoveText} Excellent coup: meme sans etre unique, il conserve un avantage clair et des pieces actives.`.trim();
+  }
+  if (move.quality === "good") {
+    if (themed) {
+      return `${bestMoveText} Bon coup, mais tu pouvais obtenir plus avec un plan autour de ${themed.toLowerCase()}.`.trim();
     }
-    if (capturedValue >= 3) {
-      return `l'adversaire peut te reprendre une piece importante (${strongestCapture.san})`;
+    return `${bestMoveText} Bon coup pratique: ta position reste saine, mais tu rates une suite plus precise.`.trim();
+  }
+  if (move.quality === "inaccuracy") {
+    if (threat) {
+      return `${bestMoveText} Imprecision: apres ton coup, ${threat.description}. Tu pouvais eviter cette pression.`.trim();
     }
+    return `${bestMoveText} Imprecision: ton coup est jouable, mais il laisse l'adversaire revenir dans la partie.`.trim();
+  }
+  if (move.quality === "mistake") {
+    if (threat) {
+      return `${bestMoveText} Erreur: ${threat.description}. Le meilleur coup gardait ta structure solide et limitait le contre-jeu.`.trim();
+    }
+    return `${bestMoveText} Erreur strategique: tu cedes l'initiative et ouvres des faiblesses autour de ton roi ou de tes pieces.`.trim();
+  }
+  if (move.quality === "blunder") {
+    if (threat) {
+      return `${bestMoveText} Gaffe: ${threat.description}. C'est une perte immediate que tu pouvais prevenir.`.trim();
+    }
+    return `${bestMoveText} Gaffe: ce coup perd un avantage majeur et donne une sequence tactique simple a l'adversaire.`.trim();
   }
 
-  const forcingCheck = replies.find((reply) => reply.san.includes("+"));
-  if (forcingCheck) {
-    return `l'adversaire declenche une attaque active sur ton roi (${forcingCheck.san})`;
+  return `${bestMoveText} Rate critique: ton coup laisse une suite forcante qui deteriore fortement ta position.`.trim();
+}
+
+async function analyzeSingleMove(input: AnalyzeMoveInput): Promise<MoveAnalysis> {
+  const { move, index, fenBefore, fenAfter, side, depth, movetime } = input;
+
+  const best = await analysisStockfishClient.analyzePosition({
+    fen: fenBefore,
+    depth,
+    movetime,
+    multipv: 1,
+    skillLevel: 20
+  });
+
+  const playedEvalRaw = await analysisStockfishClient.analyzePosition({
+    fen: fenAfter,
+    depth: Math.max(10, depth - 2),
+    movetime: Math.max(150, movetime - 50),
+    multipv: 1,
+    skillLevel: 20
+  });
+
+  const bestEval = normalizeEval(best.scoreCp, best.mate);
+  const playedEval = -normalizeEval(playedEvalRaw.scoreCp, playedEvalRaw.mate);
+  const delta = Math.max(0, bestEval - playedEval);
+  const moveUci = toUci(move);
+  const quality = classifyMove({
+    delta,
+    isBestMove: moveUci === best.bestMove,
+    bestEval,
+    playedEval,
+    side,
+    fenBefore,
+    fenAfter
+  });
+
+  const themes = detectMoveThemes(fenBefore, fenAfter, moveUci, side, delta);
+
+  const row: MoveAnalysis = {
+    ply: index + 1,
+    side,
+    moveSan: move.san,
+    moveUci,
+    bestMoveUci: best.bestMove,
+    quality,
+    bestEval,
+    playedEval,
+    evalWhite: asWhitePerspective(playedEval, side),
+    delta,
+    pv: best.pv,
+    suggestion: buildSuggestion(best.bestMove, best.pv),
+    fenBefore,
+    fenAfter,
+    gamePhase: gamePhaseFromFen(fenBefore, index + 1),
+    themes
+  };
+
+  row.bestMoveReason = explainBestMoveChoice(row);
+  row.explanation = buildExplainer(row);
+
+  return row;
+}
+
+export async function analyzeGame({ moves, depth = 14, movetime = 260, onProgress }: AnalyzeGameParams): Promise<MoveAnalysis[]> {
+  const analysis: MoveAnalysis[] = [];
+  const replay = new Chess();
+
+  for (let i = 0; i < moves.length; i += 1) {
+    const move = moves[i];
+    const side = replay.turn();
+    const fenBefore = replay.fen();
+
+    replay.move({
+      from: move.from,
+      to: move.to,
+      promotion: move.promotion
+    });
+
+    const fenAfter = replay.fen();
+    const row = await analyzeSingleMove({
+      move,
+      index: i,
+      fenBefore,
+      fenAfter,
+      side,
+      depth,
+      movetime
+    });
+
+    analysis.push(row);
+    onProgress?.(i + 1, moves.length);
   }
 
-  return null;
+  return analysis;
+}
+
+export async function analyzeGameStaged({
+  moves,
+  quickDepth = 8,
+  quickMovetime = 90,
+  deepDepth = 15,
+  deepMovetime = 220,
+  onProgress,
+  onStage
+}: AnalyzeGameStagedParams): Promise<{ quick: MoveAnalysis[]; deep: MoveAnalysis[]; final: MoveAnalysis[] }> {
+  const quick = await analyzeGame({
+    moves,
+    depth: quickDepth,
+    movetime: quickMovetime,
+    onProgress: (done, total) => onProgress?.(Math.floor((done / total) * 0.6 * total), total)
+  });
+
+  onStage?.("quick", quick);
+
+  const deep = [...quick];
+  const replay = new Chess();
+
+  for (let i = 0; i < moves.length; i += 1) {
+    const move = moves[i];
+    const quickRow = quick[i];
+    const requiresDeep = isSevereMistake(quickRow.quality) || i % 4 === 0;
+
+    const side = replay.turn();
+    const fenBefore = replay.fen();
+    replay.move({ from: move.from, to: move.to, promotion: move.promotion });
+    const fenAfter = replay.fen();
+
+    if (requiresDeep) {
+      deep[i] = await analyzeSingleMove({
+        move,
+        index: i,
+        fenBefore,
+        fenAfter,
+        side,
+        depth: deepDepth,
+        movetime: deepMovetime
+      });
+    }
+
+    onProgress?.(Math.floor(moves.length * 0.6 + (i + 1) * 0.4), moves.length);
+  }
+
+  onStage?.("deep", deep);
+
+  return {
+    quick,
+    deep,
+    final: deep
+  };
+}
+
+export function summarizeAnalysis(analysis: MoveAnalysis[]): Record<string, number> {
+  return analysis.reduce<Record<string, number>>((acc, move) => {
+    const key = qualityLabel(move.quality);
+    acc[key] = (acc[key] ?? 0) + 1;
+    return acc;
+  }, {});
+}
+
+export function formatBestMoveUci(bestMoveUci: string): string {
+  if (!bestMoveUci || bestMoveUci.length < 4) {
+    return "n/a";
+  }
+  const from = bestMoveUci.slice(0, 2);
+  const to = bestMoveUci.slice(2, 4);
+  const promotion = bestMoveUci[4];
+  const promotionText = promotion ? `, promotion ${promotion.toUpperCase()}` : "";
+  return `${from} -> ${to}${promotionText}`;
 }
 
 export function explainBestMoveChoice(move: MoveAnalysis): string {
@@ -262,46 +574,69 @@ export function explainBestMoveChoice(move: MoveAnalysis): string {
   const bestMove = formatBestMoveUci(move.bestMoveUci);
   const strategicTheme = describeMoveTheme(move.fenBefore, move.bestMoveUci);
   const avoidedThreat = detectConcreteThreat(move.fenAfter);
+  const tacticalTags = move.themes?.map((theme) => tacticalThemeLabel(theme)).join(", ");
+
+  if (avoidedThreat && tacticalTags) {
+    return `${bestMove} est fort car il ${strategicTheme}. Il traite aussi le theme ${tacticalTags.toLowerCase()} et evite que ${avoidedThreat.description}.`;
+  }
 
   if (avoidedThreat) {
-    return `${bestMove} est le meilleur coup car il ${strategicTheme}. Surtout, il evite que ${avoidedThreat}.`;
+    return `${bestMove} est le meilleur coup car il ${strategicTheme}. Surtout, il evite que ${avoidedThreat.description}.`;
+  }
+
+  if (tacticalTags) {
+    return `${bestMove} est le meilleur coup car il ${strategicTheme} et active des motifs comme ${tacticalTags.toLowerCase()}.`;
   }
 
   return `${bestMove} est le meilleur coup car il ${strategicTheme}, ce qui rend ton plan plus simple a jouer sur les prochains coups.`;
 }
 
 export function explainMoveInSimpleLanguage(move: MoveAnalysis): string {
-  const bestMoveText = move.bestMoveUci ? `Le meilleur coup etait ${formatBestMoveUci(move.bestMoveUci)}.` : "";
-  const bestTheme = move.bestMoveUci ? describeMoveTheme(move.fenBefore, move.bestMoveUci) : "gardait de meilleures perspectives";
-  const threat = detectConcreteThreat(move.fenAfter);
-
-  if (move.quality === "best" || move.quality === "excellent") {
-    return `Excellent choix: ton coup respecte le plan principal et maintient une position saine. ${bestMoveText}`.trim();
+  if (move.explanation) {
+    return move.explanation;
   }
-  if (move.quality === "brilliant") {
-    return `Coup brillant: tu trouves une ressource tactique difficile a voir qui force l'adversaire a subir le jeu. ${bestMoveText}`.trim();
-  }
+  return buildExplainer(move);
+}
 
-  if (move.quality === "good") {
-    return `Bon coup pratique, mais la suite ideale ${bestTheme}. ${bestMoveText}`.trim();
-  }
+export function buildActionableReport(analysis: MoveAnalysis[]): {
+  strengths: string[];
+  priorities: string[];
+  nextExercise: string;
+} {
+  const byQuality = summarizeAnalysis(analysis);
+  const severe = analysis.filter((move) => isSevereMistake(move.quality));
+  const tacticalErrors = severe.flatMap((move) => move.themes ?? []);
+  const topThemes = [...new Set(tacticalErrors)].slice(0, 2);
 
-  if (move.quality === "inaccuracy") {
-    if (threat) {
-      return `Imprecision: ton coup relache la position et ${threat}. ${bestMoveText}`.trim();
-    }
-    return `Imprecision positionnelle: tu perds le fil du plan et l'adversaire peut reprendre l'initiative. ${bestMoveText}`.trim();
+  const strengths: string[] = [];
+  if ((byQuality.Brillant ?? 0) > 0) {
+    strengths.push("Tu trouves des ressources tactiques difficiles quand la position devient concrete.");
   }
-
-  if (move.quality === "mistake") {
-    if (threat) {
-      return `Erreur serieuse: ${threat}. Le meilleur coup ${bestTheme}. ${bestMoveText}`.trim();
-    }
-    return `Erreur strategique: ton coup deteriorre la coordination de tes pieces et donne du contre-jeu direct. ${bestMoveText}`.trim();
+  if ((byQuality["Meilleur coup"] ?? 0) + (byQuality.Excellent ?? 0) >= Math.max(4, Math.floor(analysis.length * 0.35))) {
+    strengths.push("Tes coups de base sont solides: tu gardes souvent une structure saine.");
+  }
+  if (!strengths.length) {
+    strengths.push("Ta progression est reguliere: tu stabilises les erreurs grossieres sur plusieurs sequences.");
   }
 
-  if (threat) {
-    return `Cette gaffe permet une punition immediate: ${threat}. ${bestMoveText}`.trim();
+  const priorities: string[] = [];
+  if (topThemes.length) {
+    priorities.push(`Priorite tactique: travaille ${topThemes.map((theme) => tacticalThemeLabel(theme).toLowerCase()).join(" + ")}.`);
   }
-  return `Cette gaffe perd une partie importante de la position (materiel, securite du roi ou initiative). ${bestMoveText}`.trim();
+  if (severe.length >= 2) {
+    priorities.push("Avant chaque coup critique, force-toi a verifier la menace adverse la plus directe.");
+  }
+  if (!priorities.length) {
+    priorities.push("Ameliore la precision en milieu de jeu sur les echanges de pieces mineures.");
+  }
+
+  const nextExercise = topThemes.includes("hanging_piece")
+    ? "Exercice immediat: 10 puzzles " + '"pieces pendues"' + " en cadence 3 minutes."
+    : "Exercice immediat: 10 puzzles de tactique mixte (fourchette, clouage, enfilade).";
+
+  return {
+    strengths,
+    priorities,
+    nextExercise
+  };
 }

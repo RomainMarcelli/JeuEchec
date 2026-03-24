@@ -21,7 +21,7 @@ interface PostGameInsightsModalProps {
   onNewGame: () => void;
 }
 
-const QUALITY_ORDER: MoveQuality[] = ["brilliant", "best", "excellent", "good", "inaccuracy", "mistake", "blunder"];
+const QUALITY_ORDER: MoveQuality[] = ["brilliant", "best", "excellent", "good", "inaccuracy", "mistake", "blunder", "miss"];
 
 function resultTitle(result: GameResult | null): string {
   if (result === "win") {

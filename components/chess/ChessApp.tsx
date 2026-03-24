@@ -12,11 +12,30 @@ import { AdvantageBar } from "@/components/chess/AdvantageBar";
 import { CapturedPieces } from "@/components/chess/CapturedPieces";
 import { ReviewTimeline } from "@/components/chess/ReviewTimeline";
 import { EvaluationChart } from "@/components/chess/EvaluationChart";
-import { analyzeGame, explainBestMoveChoice, formatBestMoveUci, summarizeAnalysis } from "@/lib/chess/analysis";
+import {
+  analyzeGameStaged,
+  buildActionableReport,
+  explainBestMoveChoice,
+  formatBestMoveUci,
+  summarizeAnalysis
+} from "@/lib/chess/analysis";
 import { detectOpening } from "@/lib/openings";
 import { playSound, setSoundEnabled } from "@/lib/sounds";
-import { stockfishClient } from "@/lib/stockfish/client";
-import { AuthUser, GameResult, MoveAnalysis, ProfileResponse, StoredGame } from "@/lib/types";
+import { analysisStockfishClient, liveEvalStockfishClient } from "@/lib/stockfish/client";
+import { realtimeClient } from "@/lib/realtime/client";
+import { computeJitter, describeNetwork, gradeNetwork, NetworkConnectionState, type NetworkQualityGrade } from "@/lib/network-quality";
+import { DEFAULT_TIME_CONTROL, sanitizeTimeControl, TIME_CONTROL_PRESETS } from "@/lib/time-control";
+import {
+  AnalysisScope,
+  AuthUser,
+  GameResult,
+  LiveGameState,
+  MoveAnalysis,
+  ProfileResponse,
+  StoredGame,
+  TimeControl,
+  TimeControlPreset
+} from "@/lib/types";
 
 const Chessboard = dynamic(() => import("react-chessboard").then((module) => module.Chessboard), {
   ssr: false
@@ -27,6 +46,11 @@ const ENGINE_DEBUG = process.env.NEXT_PUBLIC_ENGINE_DEBUG === "1";
 const HISTORY_RESET_KEY = "echec-history-reset-v2";
 const ANALYSIS_SCOPE_KEY = "echec-analysis-scope";
 const ACTIVE_GAME_KEY = "echec-active-game-v1";
+const COACH_MODE_KEY = "echec-coach-mode-v1";
+const TIME_CONTROL_KEY = "echec-time-control-v2";
+const TIME_CONTROL_STATE_KEY = "echec-time-control-state-v1";
+const PLAYER_COLOR_KEY = "echec-player-color-v1";
+const STANDARD_TIME_PRESETS: TimeControlPreset[] = ["unlimited", "bullet", "blitz", "rapid", "classical"];
 
 type PromotionChoice = {
   from: Square;
@@ -46,10 +70,31 @@ type CapturedState = {
   blackAdvantage: number;
 };
 
-type AnalysisScope = "player" | "all";
+type PremoveChoice = {
+  from: Square;
+  to: Square;
+  promotion?: "q" | "r" | "b" | "n";
+};
+
+type PlayerColorPreference = "white" | "black" | "random";
+
+interface ClockState {
+  whiteMs: number;
+  blackMs: number;
+  active: "w" | "b";
+}
+
+interface NetworkQualityState {
+  connection: NetworkConnectionState;
+  latencyMs: number | null;
+  jitterMs: number | null;
+  grade: NetworkQualityGrade;
+}
 
 type PersistedGameState = {
   userId: number;
+  liveGameId: string | null;
+  liveReconnectToken: string | null;
   botElo: number;
   moves: string[];
   analysis: MoveAnalysis[];
@@ -58,6 +103,12 @@ type PersistedGameState = {
   lastReplayMoves: string[];
   gameResult: GameResult | null;
   finalized: boolean;
+  timeControl?: TimeControl;
+  clockState?: ClockState;
+  premove?: PremoveChoice | null;
+  forcedResult?: GameResult | null;
+  preferredPlayerColor?: PlayerColorPreference;
+  currentPlayerColor?: "white" | "black";
 };
 
 function normalizePlayableElo(value: number): number {
@@ -83,6 +134,31 @@ const START_COUNTS: Record<string, number> = {
   q: 1
 };
 
+function buildInitialClock(timeControl: TimeControl): ClockState {
+  return {
+    whiteMs: timeControl.initialMs,
+    blackMs: timeControl.initialMs,
+    active: "w"
+  };
+}
+
+function formatClock(ms: number): string {
+  const totalSeconds = Math.max(0, Math.floor(ms / 1000));
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+}
+
+function formatTimeControlBadge(timeControl: TimeControl): string {
+  if (timeControl.preset === "unlimited") {
+    return "ILLIMITE";
+  }
+  const minutes = Math.max(0, Math.floor(timeControl.initialMs / 60000));
+  const increment = Math.max(0, Math.floor(timeControl.incrementMs / 1000));
+  const label = timeControl.preset === "custom" ? "PERSO" : timeControl.preset.toUpperCase();
+  return `${label} ${minutes}+${increment}`;
+}
+
 function getBotConfig(elo: number) {
   const clamped = normalizePlayableElo(elo);
   const ratio = (clamped - 600) / 2200;
@@ -97,9 +173,14 @@ function toUci(move: Move): string {
   return `${move.from}${move.to}${move.promotion ?? ""}`;
 }
 
-function getGameResultFromWhitePerspective(game: Chess): GameResult {
+function getGameResultFromPlayerPerspective(game: Chess, playerColor: "white" | "black", forcedResult?: GameResult | null): GameResult {
+  if (forcedResult) {
+    return forcedResult;
+  }
   if (game.isCheckmate()) {
-    return game.turn() === "b" ? "win" : "loss";
+    const winner = game.turn() === "b" ? "w" : "b";
+    const playerSide = playerColor === "black" ? "b" : "w";
+    return winner === playerSide ? "win" : "loss";
   }
   return "draw";
 }
@@ -127,6 +208,54 @@ function parseUci(uci: string): { from: Square; to: Square; promotion?: "q" | "r
     to: uci.slice(2, 4) as Square,
     promotion: promotion && ["q", "r", "b", "n"].includes(promotion) ? (promotion as "q" | "r" | "b" | "n") : undefined
   };
+}
+
+function replayFromUciMoves(moves: string[]): Chess {
+  const replay = new Chess();
+  for (const uci of moves) {
+    const parsed = parseUci(uci);
+    if (!parsed) {
+      continue;
+    }
+    replay.move(parsed);
+  }
+  return replay;
+}
+
+function coerceLiveGame(raw: unknown): LiveGameState | null {
+  if (!raw || typeof raw !== "object") {
+    return null;
+  }
+
+  const value = raw as Partial<LiveGameState>;
+  if (!value.id || !value.reconnectToken || !value.fen || !value.turn) {
+    return null;
+  }
+
+  return {
+    id: value.id,
+    reconnectToken: value.reconnectToken,
+    status: value.status ?? "active",
+    playerColor: value.playerColor ?? "white",
+    timeControl: value.timeControl ?? TIME_CONTROL_PRESETS.blitz,
+    fen: value.fen,
+    moves: Array.isArray(value.moves) ? value.moves : [],
+    clockWhiteMs: Number(value.clockWhiteMs ?? 0),
+    clockBlackMs: Number(value.clockBlackMs ?? 0),
+    turn: value.turn,
+    lastMoveAt: value.lastMoveAt ?? new Date().toISOString(),
+    createdAt: value.createdAt ?? new Date().toISOString(),
+    updatedAt: value.updatedAt ?? new Date().toISOString()
+  };
+}
+
+function createFenWithTurn(fen: string, turn: "w" | "b"): string {
+  const parts = fen.split(" ");
+  if (parts.length < 2) {
+    return fen;
+  }
+  parts[1] = turn;
+  return parts.join(" ");
 }
 
 function buildReviewFen(moves: string[], ply: number): string {
@@ -227,6 +356,9 @@ export function ChessApp() {
   const botTurnIdRef = useRef(0);
   const boardStageRef = useRef<HTMLDivElement | null>(null);
   const hasRestoredGameRef = useRef(false);
+  const hasReconnectedRef = useRef(false);
+  const lastCommittedFenRef = useRef<string>("");
+  const latencySamplesRef = useRef<number[]>([]);
 
   const [fen, setFen] = useState(gameRef.current.fen());
   const [moves, setMoves] = useState<Move[]>([]);
@@ -245,10 +377,27 @@ export function ChessApp() {
   const [analysisPreviewMode, setAnalysisPreviewMode] = useState<"played" | "best">("played");
   const [analysisScope, setAnalysisScope] = useState<AnalysisScope>("player");
   const [liveEvalCp, setLiveEvalCp] = useState(0);
+  const [analysisStage, setAnalysisStage] = useState<"idle" | "quick" | "deep">("idle");
+  const [coachMode, setCoachMode] = useState(false);
+  const [liveGameId, setLiveGameId] = useState<string | null>(null);
+  const [liveReconnectToken, setLiveReconnectToken] = useState<string | null>(null);
+  const [liveSyncState, setLiveSyncState] = useState<"idle" | "syncing" | "synced" | "error">("idle");
+  const [networkQuality, setNetworkQuality] = useState<NetworkQualityState>({
+    connection: "disconnected",
+    latencyMs: null,
+    jitterMs: null,
+    grade: "offline"
+  });
 
   const [profile, setProfile] = useState<ProfileResponse | null>(null);
   const [history, setHistory] = useState<StoredGame[]>([]);
   const [eloInput, setEloInput] = useState("600");
+  const [timeControl, setTimeControl] = useState<TimeControl>(DEFAULT_TIME_CONTROL);
+  const [customMinutesInput, setCustomMinutesInput] = useState("7");
+  const [customIncrementInput, setCustomIncrementInput] = useState("3");
+  const [clockState, setClockState] = useState<ClockState>(() => buildInitialClock(DEFAULT_TIME_CONTROL));
+  const [preferredPlayerColor, setPreferredPlayerColor] = useState<PlayerColorPreference>("white");
+  const [currentPlayerColor, setCurrentPlayerColor] = useState<"white" | "black">("white");
 
   const [authUser, setAuthUser] = useState<AuthUser | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
@@ -261,6 +410,7 @@ export function ChessApp() {
 
   const [showEndFx, setShowEndFx] = useState(false);
   const [gameResult, setGameResult] = useState<GameResult | null>(null);
+  const [forcedResult, setForcedResult] = useState<GameResult | null>(null);
   const [showInsights, setShowInsights] = useState(false);
   const [insightsView, setInsightsView] = useState<"summary" | "full">("summary");
   const [bestMoveCoach, setBestMoveCoach] = useState<BestMoveCoachState | null>(null);
@@ -273,8 +423,13 @@ export function ChessApp() {
   const [reviewGame, setReviewGame] = useState<StoredGame | null>(null);
   const [reviewPly, setReviewPly] = useState(0);
   const [isResettingHistory, setIsResettingHistory] = useState(false);
+  const [premove, setPremove] = useState<PremoveChoice | null>(null);
+  const [actionableReport, setActionableReport] = useState<{ strengths: string[]; priorities: string[]; nextExercise: string } | null>(null);
 
   const isReviewMode = Boolean(reviewGame);
+  const playerSide = currentPlayerColor === "black" ? "b" : "w";
+  const botSide = playerSide === "w" ? "b" : "w";
+  const isUnlimitedTime = timeControl.preset === "unlimited";
 
   const refreshState = useCallback(() => {
     if (!isMountedRef.current) {
@@ -283,6 +438,109 @@ export function ChessApp() {
     setFen(gameRef.current.fen());
     setMoves(gameRef.current.history({ verbose: true }));
   }, []);
+
+  const applyLiveGameState = useCallback(
+    (live: LiveGameState, options?: { preserveAnalysis?: boolean }) => {
+      const replay = replayFromUciMoves(live.moves);
+      if (replay.fen() !== live.fen) {
+        try {
+          replay.load(live.fen);
+        } catch {
+          // Keep reconstructed replay as fallback.
+        }
+      }
+
+      gameRef.current = replay;
+      setTimeControl(live.timeControl);
+      setCurrentPlayerColor(live.playerColor);
+      setClockState({
+        whiteMs: live.clockWhiteMs,
+        blackMs: live.clockBlackMs,
+        active: live.turn
+      });
+      if (!options?.preserveAnalysis) {
+        setAnalysis([]);
+        setAnalysisPly(null);
+      }
+      refreshState();
+      lastCommittedFenRef.current = live.fen;
+    },
+    [refreshState]
+  );
+
+  const createLiveSession = useCallback(async () => {
+    if (!authUser) {
+      return null;
+    }
+    const resolvedPlayerColor: "white" | "black" =
+      preferredPlayerColor === "random" ? (Math.random() < 0.5 ? "white" : "black") : preferredPlayerColor;
+
+    setLiveSyncState("syncing");
+    const response = await fetchJson<{ game: LiveGameState }>("/api/v1/games", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        playerColor: resolvedPlayerColor,
+        timeControl
+      })
+    });
+
+    setLiveGameId(response.game.id);
+    setLiveReconnectToken(response.game.reconnectToken);
+    setLiveSyncState("synced");
+    applyLiveGameState(response.game);
+    return response.game;
+  }, [applyLiveGameState, authUser, preferredPlayerColor, timeControl]);
+
+  const reconnectLiveSession = useCallback(
+    async (targetGameId: string, token: string) => {
+      setLiveSyncState("syncing");
+      const response = await fetchJson<{ game: LiveGameState }>(`/api/v1/games/${targetGameId}/reconnect`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ reconnectToken: token })
+      });
+
+      setLiveGameId(response.game.id);
+      setLiveReconnectToken(response.game.reconnectToken);
+      setLiveSyncState("synced");
+      applyLiveGameState(response.game, { preserveAnalysis: true });
+      return response.game;
+    },
+    [applyLiveGameState]
+  );
+
+  const applyLiveSnapshot = useCallback(
+    (live: LiveGameState) => {
+      const currentMovesCount = gameRef.current.history().length;
+      const fenChanged = gameRef.current.fen() !== live.fen || currentMovesCount !== live.moves.length;
+
+      if (fenChanged) {
+        applyLiveGameState(live, { preserveAnalysis: true });
+        return;
+      }
+
+      setTimeControl(live.timeControl);
+      setCurrentPlayerColor(live.playerColor);
+      setClockState({
+        whiteMs: live.clockWhiteMs,
+        blackMs: live.clockBlackMs,
+        active: live.turn
+      });
+      lastCommittedFenRef.current = live.fen;
+    },
+    [applyLiveGameState]
+  );
+
+  const syncClockFromServer = useCallback(async () => {
+    if (!liveGameId) {
+      return;
+    }
+
+    const response = await fetchJson<{ game: LiveGameState }>(`/api/v1/games/${liveGameId}/clock`, { cache: "no-store" });
+    applyLiveSnapshot(response.game);
+    setLiveSyncState("synced");
+  }, [applyLiveSnapshot, liveGameId]);
 
   const loadProfile = useCallback(async () => {
     const profileData = await fetchJson<ProfileResponse>("/api/profile");
@@ -325,7 +583,9 @@ export function ChessApp() {
 
     return () => {
       isMountedRef.current = false;
-      stockfishClient.dispose();
+      realtimeClient.disconnect();
+      liveEvalStockfishClient.dispose();
+      analysisStockfishClient.dispose();
     };
   }, [reloadPlayerData]);
 
@@ -373,6 +633,31 @@ export function ChessApp() {
 
     const savedScope = window.localStorage.getItem(ANALYSIS_SCOPE_KEY);
     setAnalysisScope(savedScope === "all" ? "all" : "player");
+
+    const savedCoachMode = window.localStorage.getItem(COACH_MODE_KEY);
+    setCoachMode(savedCoachMode === "on");
+
+    const savedTimeControlState = window.localStorage.getItem(TIME_CONTROL_STATE_KEY);
+    const savedTimeControlPreset = window.localStorage.getItem(TIME_CONTROL_KEY) as TimeControlPreset | null;
+    const restoredTimeControl = savedTimeControlState
+      ? sanitizeTimeControl(savedTimeControlState, DEFAULT_TIME_CONTROL)
+      : savedTimeControlPreset && TIME_CONTROL_PRESETS[savedTimeControlPreset]
+        ? TIME_CONTROL_PRESETS[savedTimeControlPreset]
+        : DEFAULT_TIME_CONTROL;
+    setTimeControl(restoredTimeControl);
+    setClockState(buildInitialClock(restoredTimeControl));
+    setCustomMinutesInput(String(Math.max(1, Math.round(restoredTimeControl.initialMs / 60000))));
+    setCustomIncrementInput(String(Math.max(0, Math.round(restoredTimeControl.incrementMs / 1000))));
+
+    const savedPlayerColor = window.localStorage.getItem(PLAYER_COLOR_KEY) as PlayerColorPreference | null;
+    if (savedPlayerColor === "white" || savedPlayerColor === "black" || savedPlayerColor === "random") {
+      setPreferredPlayerColor(savedPlayerColor);
+    } else {
+      setPreferredPlayerColor("white");
+    }
+
+    liveEvalStockfishClient.prewarm();
+    analysisStockfishClient.prewarm();
   }, []);
 
   useEffect(() => {
@@ -390,6 +675,27 @@ export function ChessApp() {
   }, [analysisScope]);
 
   useEffect(() => {
+    window.localStorage.setItem(COACH_MODE_KEY, coachMode ? "on" : "off");
+  }, [coachMode]);
+
+  useEffect(() => {
+    window.localStorage.setItem(TIME_CONTROL_KEY, timeControl.preset);
+    window.localStorage.setItem(TIME_CONTROL_STATE_KEY, JSON.stringify(timeControl));
+  }, [timeControl]);
+
+  useEffect(() => {
+    window.localStorage.setItem(PLAYER_COLOR_KEY, preferredPlayerColor);
+  }, [preferredPlayerColor]);
+
+  useEffect(() => {
+    if (timeControl.preset !== "custom") {
+      return;
+    }
+    setCustomMinutesInput(String(Math.max(1, Math.round(timeControl.initialMs / 60000))));
+    setCustomIncrementInput(String(Math.max(0, Math.round(timeControl.incrementMs / 1000))));
+  }, [timeControl.incrementMs, timeControl.initialMs, timeControl.preset]);
+
+  useEffect(() => {
     if (!authUser || hasRestoredGameRef.current) {
       return;
     }
@@ -404,8 +710,37 @@ export function ChessApp() {
         return;
       }
 
+      if (parsed.liveGameId) {
+        setLiveGameId(parsed.liveGameId);
+      }
+      if (parsed.liveReconnectToken) {
+        setLiveReconnectToken(parsed.liveReconnectToken);
+      }
+
       if (Number.isFinite(parsed.botElo)) {
         setBotElo(normalizePlayableElo(parsed.botElo));
+      }
+      if (parsed.timeControl?.preset && TIME_CONTROL_PRESETS[parsed.timeControl.preset]) {
+        setTimeControl(parsed.timeControl);
+      }
+      if (parsed.preferredPlayerColor === "white" || parsed.preferredPlayerColor === "black" || parsed.preferredPlayerColor === "random") {
+        setPreferredPlayerColor(parsed.preferredPlayerColor);
+      }
+      if (parsed.currentPlayerColor === "white" || parsed.currentPlayerColor === "black") {
+        setCurrentPlayerColor(parsed.currentPlayerColor);
+      }
+      if (parsed.clockState) {
+        setClockState({
+          whiteMs: parsed.clockState.whiteMs,
+          blackMs: parsed.clockState.blackMs,
+          active: parsed.clockState.active
+        });
+      }
+      if (parsed.premove) {
+        setPremove(parsed.premove);
+      }
+      if (parsed.forcedResult) {
+        setForcedResult(parsed.forcedResult);
       }
 
       const replay = new Chess();
@@ -436,6 +771,7 @@ export function ChessApp() {
   useEffect(() => {
     if (!authUser) {
       hasRestoredGameRef.current = false;
+      hasReconnectedRef.current = false;
     }
   }, [authUser]);
 
@@ -446,6 +782,160 @@ export function ChessApp() {
     setBotElo(normalizePlayableElo(profile.currentElo));
     setEloInput(String(normalizePlayableElo(profile.currentElo)));
   }, [profile]);
+
+  useEffect(() => {
+    if (!authUser || !hasRestoredGameRef.current || hasReconnectedRef.current) {
+      return;
+    }
+
+    let cancelled = false;
+    hasReconnectedRef.current = true;
+
+    const ensureLiveState = async () => {
+      try {
+        if (liveGameId && liveReconnectToken) {
+          await reconnectLiveSession(liveGameId, liveReconnectToken);
+          return;
+        }
+        await createLiveSession();
+      } catch {
+        if (!cancelled) {
+          setLiveSyncState("error");
+        }
+      }
+    };
+
+    void ensureLiveState();
+    return () => {
+      cancelled = true;
+    };
+  }, [authUser, createLiveSession, liveGameId, liveReconnectToken, reconnectLiveSession]);
+
+  useEffect(() => {
+    if (!liveGameId) {
+      realtimeClient.disconnect();
+      return;
+    }
+
+    realtimeClient.connect(liveGameId);
+    const unsubscribe = realtimeClient.subscribe((event) => {
+      if (event.type === "reconnect_sync" || event.type === "game_state" || event.type === "move_committed") {
+        const snapshot = coerceLiveGame((event as { snapshot?: unknown }).snapshot);
+        if (!snapshot || snapshot.id !== liveGameId) {
+          return;
+        }
+        if (snapshot.fen === lastCommittedFenRef.current) {
+          return;
+        }
+        applyLiveSnapshot(snapshot);
+      }
+
+      if (event.type === "connection_state") {
+        setNetworkQuality((current) => {
+          if (event.state === "disconnected" || event.state === "error") {
+            latencySamplesRef.current = [];
+            return {
+              connection: event.state,
+              latencyMs: null,
+              jitterMs: null,
+              grade: "offline"
+            };
+          }
+          return {
+            ...current,
+            connection: event.state,
+            grade: gradeNetwork(event.state, current.latencyMs, current.jitterMs)
+          };
+        });
+      }
+
+      if (event.type === "pong") {
+        if (typeof event.clientTs !== "number") {
+          return;
+        }
+
+        const sample = Math.max(1, Date.now() - event.clientTs);
+        const nextSamples = [...latencySamplesRef.current, sample].slice(-8);
+        latencySamplesRef.current = nextSamples;
+        const avgLatency = Math.round(nextSamples.reduce((sum, value) => sum + value, 0) / nextSamples.length);
+        const jitterMs = computeJitter(nextSamples);
+
+        setNetworkQuality((current) => ({
+          connection: current.connection === "connected" ? "connected" : current.connection,
+          latencyMs: avgLatency,
+          jitterMs,
+          grade: gradeNetwork(current.connection, avgLatency, jitterMs)
+        }));
+      }
+    });
+
+    const heartbeatTimer = window.setInterval(() => {
+      realtimeClient.send({ type: "ping", clientTs: Date.now() });
+    }, 2500);
+    realtimeClient.send({ type: "ping", clientTs: Date.now() });
+
+    return () => {
+      window.clearInterval(heartbeatTimer);
+      unsubscribe();
+      realtimeClient.disconnect();
+    };
+  }, [applyLiveSnapshot, liveGameId]);
+
+  useEffect(() => {
+    if (!authUser || !liveGameId || isReviewMode || Boolean(analysisPly) || showInsights || gameRef.current.isGameOver()) {
+      return;
+    }
+
+    let cancelled = false;
+    const sync = async () => {
+      try {
+        await syncClockFromServer();
+      } catch {
+        if (!cancelled) {
+          setLiveSyncState("error");
+        }
+      }
+    };
+
+    void sync();
+    const interval = window.setInterval(() => {
+      void sync();
+    }, 500);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(interval);
+    };
+  }, [analysisPly, authUser, isReviewMode, liveGameId, showInsights, syncClockFromServer]);
+
+  useEffect(() => {
+    if (isReviewMode || analysisPly) {
+      return;
+    }
+    setClockState((current) => ({
+      ...current,
+      active: gameRef.current.turn()
+    }));
+  }, [analysisPly, fen, isReviewMode]);
+
+  useEffect(() => {
+    if (moves.length > 0) {
+      return;
+    }
+    setClockState(buildInitialClock(timeControl));
+  }, [moves.length, timeControl]);
+
+  useEffect(() => {
+    if (!authUser || !liveGameId) {
+      latencySamplesRef.current = [];
+      setNetworkQuality({
+        connection: "disconnected",
+        latencyMs: null,
+        jitterMs: null,
+        grade: "offline"
+      });
+    }
+  }, [authUser, liveGameId]);
 
   useEffect(() => {
     if (!authUser || !hasRestoredGameRef.current) {
@@ -459,6 +949,8 @@ export function ChessApp() {
 
     const payload: PersistedGameState = {
       userId: authUser.id,
+      liveGameId,
+      liveReconnectToken,
       botElo,
       moves: moves.map((move) => toUci(move)),
       analysis,
@@ -466,11 +958,34 @@ export function ChessApp() {
       analysisPreviewMode,
       lastReplayMoves,
       gameResult,
-      finalized: finalizedRef.current
+      finalized: finalizedRef.current,
+      timeControl,
+      clockState,
+      premove,
+      forcedResult,
+      preferredPlayerColor,
+      currentPlayerColor
     };
 
     window.localStorage.setItem(ACTIVE_GAME_KEY, JSON.stringify(payload));
-  }, [analysis, analysisPly, analysisPreviewMode, authUser, botElo, gameResult, lastReplayMoves, moves]);
+  }, [
+    analysis,
+    analysisPly,
+    analysisPreviewMode,
+    authUser,
+    botElo,
+    clockState,
+    forcedResult,
+    gameResult,
+    lastReplayMoves,
+    liveGameId,
+    liveReconnectToken,
+    moves,
+    premove,
+    timeControl,
+    preferredPlayerColor,
+    currentPlayerColor
+  ]);
 
   const updateBoardSize = useCallback(() => {
     const node = boardStageRef.current;
@@ -534,8 +1049,11 @@ export function ChessApp() {
   }, [reviewGame, reviewPly]);
 
   const analysisSource = reviewGame?.analysis ?? analysis;
-  const playerSide = useMemo<"w" | "b">(() => (reviewGame?.playerColor === "black" ? "b" : "w"), [reviewGame?.playerColor]);
-  const playerAnalysis = useMemo(() => analysisSource.filter((row) => row.side === playerSide), [analysisSource, playerSide]);
+  const analysisPlayerSide = useMemo<"w" | "b">(
+    () => (reviewGame?.playerColor === "black" ? "b" : playerSide),
+    [playerSide, reviewGame?.playerColor]
+  );
+  const playerAnalysis = useMemo(() => analysisSource.filter((row) => row.side === analysisPlayerSide), [analysisSource, analysisPlayerSide]);
   const scopedAnalysis = useMemo(() => (analysisScope === "all" ? analysisSource : playerAnalysis), [analysisScope, analysisSource, playerAnalysis]);
   const analysisPreviewFen = useMemo(() => {
     if (!analysisPly || !analysisSource[analysisPly - 1]) {
@@ -578,6 +1096,58 @@ export function ChessApp() {
     return liveEvalCp;
   }, [analysisPly, analysisSource, liveEvalCp, isReviewMode, reviewGame, reviewPly]);
 
+  const networkLabel = useMemo(() => describeNetwork(networkQuality.grade), [networkQuality.grade]);
+
+  const networkClassName = useMemo(() => {
+    if (networkQuality.grade === "excellent" || networkQuality.grade === "good") {
+      return "network-chip-good";
+    }
+    if (networkQuality.grade === "fair") {
+      return "network-chip-fair";
+    }
+    if (networkQuality.grade === "poor") {
+      return "network-chip-poor";
+    }
+    return "network-chip-offline";
+  }, [networkQuality.grade]);
+
+  const commitMoveToLive = useCallback(
+    async (moveUci: string) => {
+      if (!liveGameId) {
+        return;
+      }
+
+      try {
+        const response = await fetchJson<{ game: LiveGameState; legal: boolean; appliedMoveUci: string | null }>(
+          `/api/v1/games/${liveGameId}/move`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              moveUci
+            })
+          }
+        );
+
+        if (!response.legal) {
+          await reconnectLiveSession(liveGameId, liveReconnectToken ?? "");
+          return;
+        }
+
+        lastCommittedFenRef.current = response.game.fen;
+        applyLiveSnapshot(response.game);
+        realtimeClient.send({
+          type: "move_committed",
+          gameId: liveGameId,
+          snapshot: response.game
+        });
+      } catch {
+        setLiveSyncState("error");
+      }
+    },
+    [applyLiveSnapshot, liveGameId, liveReconnectToken, reconnectLiveSession]
+  );
+
   const makeMove = useCallback(
     (input: { from: Square; to: Square; promotion?: "q" | "r" | "b" | "n" }, byBot = false): boolean => {
       const game = gameRef.current;
@@ -594,7 +1164,10 @@ export function ChessApp() {
         setTargetHints([]);
         setAnalysisPly(null);
         setAnalysisPreviewMode("played");
+        setPremove(null);
         refreshState();
+        const committedUci = `${result.from}${result.to}${result.promotion ?? ""}`;
+        void commitMoveToLive(committedUci);
 
         if (game.isGameOver()) {
           playSound("end");
@@ -607,27 +1180,37 @@ export function ChessApp() {
         return false;
       }
     },
-    [refreshState]
+    [commitMoveToLive, refreshState]
   );
 
   const handleSquareSelection = useCallback(
     (square: string) => {
-      if (!authUser || botThinking || isReplaying || gameRef.current.turn() !== "w" || isReviewMode || analysisPly) {
+      if (!authUser || isReplaying || isReviewMode || analysisPly || forcedResult) {
         return;
       }
 
       const sq = square as Square;
       const game = gameRef.current;
+      const isPlayerTurn = game.turn() === playerSide && !botThinking;
+      const sourceFen = isPlayerTurn ? game.fen() : createFenWithTurn(game.fen(), playerSide);
+      const replay = new Chess(sourceFen);
 
       const directTarget = targetHints.find((hint) => hint.to === sq);
       if (selectedSquare && directTarget) {
-        const selectedPiece = game.get(selectedSquare);
-        const isPromotion = selectedPiece?.type === "p" && selectedSquare[1] === "7" && sq[1] === "8";
+        const selectedPiece = replay.get(selectedSquare);
+        const isPromotion =
+          selectedPiece?.type === "p" &&
+          ((playerSide === "w" && selectedSquare[1] === "7" && sq[1] === "8") ||
+            (playerSide === "b" && selectedSquare[1] === "2" && sq[1] === "1"));
 
         if (isPromotion) {
-          setPromotion({ from: selectedSquare, to: sq, color: "w" });
-        } else {
+          setPromotion({ from: selectedSquare, to: sq, color: playerSide });
+        } else if (isPlayerTurn) {
           makeMove({ from: selectedSquare, to: sq });
+        } else {
+          setPremove({ from: selectedSquare, to: sq });
+          setSelectedSquare(null);
+          setTargetHints([]);
         }
         return;
       }
@@ -638,14 +1221,14 @@ export function ChessApp() {
         return;
       }
 
-      const piece = game.get(sq);
-      if (!piece || piece.color !== "w") {
+      const piece = replay.get(sq);
+      if (!piece || piece.color !== playerSide) {
         setSelectedSquare(null);
         setTargetHints([]);
         return;
       }
 
-      const legal = game.moves({ square: sq, verbose: true });
+      const legal = replay.moves({ square: sq, verbose: true });
       setSelectedSquare(sq);
       setTargetHints(
         legal.map((move) => ({
@@ -654,41 +1237,60 @@ export function ChessApp() {
         }))
       );
     },
-    [analysisPly, authUser, botThinking, isReplaying, isReviewMode, makeMove, selectedSquare, targetHints]
+    [analysisPly, authUser, botThinking, forcedResult, isReplaying, isReviewMode, makeMove, playerSide, selectedSquare, targetHints]
   );
 
   const handlePlayerDrop = useCallback(
     (sourceSquare: string, targetSquare: string, piece: string) => {
-      if (!authUser || botThinking || isReplaying || gameRef.current.turn() !== "w" || isReviewMode || analysisPly) {
+      if (!authUser || isReplaying || isReviewMode || analysisPly || forcedResult) {
         return false;
       }
 
       const from = sourceSquare as Square;
       const to = targetSquare as Square;
-      const isPromotion = piece === "wP" && from[1] === "7" && to[1] === "8";
+      const playerPawn = playerSide === "w" ? "wP" : "bP";
+      const isPromotion = piece === playerPawn && ((playerSide === "w" && from[1] === "7" && to[1] === "8") || (playerSide === "b" && from[1] === "2" && to[1] === "1"));
+      const isPlayerTurn = gameRef.current.turn() === playerSide && !botThinking;
 
       if (isPromotion) {
-        setPromotion({ from, to, color: "w" });
+        if (isPlayerTurn) {
+          setPromotion({ from, to, color: playerSide });
+        } else {
+          setPremove({ from, to, promotion: "q" });
+        }
         return false;
       }
 
-      return makeMove({ from, to });
+      if (isPlayerTurn) {
+        return makeMove({ from, to });
+      }
+
+      const replay = new Chess(createFenWithTurn(gameRef.current.fen(), playerSide));
+      const legal = replay.moves({ square: from, verbose: true }).some((move) => move.to === to);
+      if (!legal) {
+        return false;
+      }
+      setPremove({ from, to });
+      setSelectedSquare(null);
+      setTargetHints([]);
+      return false;
     },
-    [analysisPly, authUser, botThinking, isReplaying, isReviewMode, makeMove]
+    [analysisPly, authUser, botThinking, forcedResult, isReplaying, isReviewMode, makeMove, playerSide]
   );
 
   const saveFinishedGame = useCallback(
     async (analysisRows: MoveAnalysis[]) => {
       const game = gameRef.current;
-      const result = getGameResultFromWhitePerspective(game);
+      const result = getGameResultFromPlayerPerspective(game, currentPlayerColor, forcedResult);
       const payload = {
         result,
         botElo,
-        playerColor: "white",
+        playerColor: currentPlayerColor,
         opening,
         pgn: game.pgn(),
         moves: moves.map((move) => toUci(move)),
-        analysis: analysisRows
+        analysis: analysisRows,
+        timeControl
       };
 
       const response = await fetchJson<{ profile: ProfileResponse }>("/api/games", {
@@ -700,7 +1302,7 @@ export function ChessApp() {
       setProfile(response.profile);
       await loadHistory();
     },
-    [botElo, loadHistory, moves, opening]
+    [botElo, currentPlayerColor, forcedResult, loadHistory, moves, opening, timeControl]
   );
 
   const runPostGameAnalysis = useCallback(async () => {
@@ -712,7 +1314,7 @@ export function ChessApp() {
     const currentMoves = gameRef.current.history({ verbose: true });
     setLastReplayMoves(currentMoves.map((move) => toUci(move)));
 
-    const result = getGameResultFromWhitePerspective(gameRef.current);
+    const result = getGameResultFromPlayerPerspective(gameRef.current, currentPlayerColor, forcedResult);
     setGameResult(result);
     setShowEndFx(true);
 
@@ -725,15 +1327,23 @@ export function ChessApp() {
 
     try {
       setAnalysisProgress({ done: 0, total: currentMoves.length });
+      setAnalysisStage("quick");
 
-      const analysisPromise = analyzeGame({
+      const analysisPromise = analyzeGameStaged({
         moves: currentMoves,
-        depth: 8,
-        movetime: 70,
-        onProgress: (done, total) => setAnalysisProgress({ done, total })
-      }).then(async (rows) => {
-        setAnalysis(rows);
-        await saveFinishedGame(rows);
+        quickDepth: 8,
+        quickMovetime: 80,
+        deepDepth: 15,
+        deepMovetime: 210,
+        onProgress: (done, total) => setAnalysisProgress({ done, total }),
+        onStage: (stage, rows) => {
+          setAnalysis(rows);
+          setAnalysisStage(stage);
+        }
+      }).then(async (resultRows) => {
+        setAnalysis(resultRows.final);
+        setActionableReport(buildActionableReport(resultRows.final));
+        await saveFinishedGame(resultRows.final);
       });
 
       await Promise.all([analysisPromise, delay(1800)]);
@@ -741,30 +1351,31 @@ export function ChessApp() {
       setError(err instanceof Error ? err.message : "Analyse post-partie indisponible.");
     } finally {
       setAnalysisProgress(null);
+      setAnalysisStage("idle");
       setShowEndFx(false);
       setShowInsights(true);
       setInsightsView("summary");
       setActiveSection("analysis");
     }
-  }, [authUser, saveFinishedGame]);
+  }, [authUser, currentPlayerColor, forcedResult, saveFinishedGame]);
 
   useEffect(() => {
-    if (gameRef.current.isGameOver() && !isReviewMode) {
+    if ((gameRef.current.isGameOver() || forcedResult) && !isReviewMode) {
       void runPostGameAnalysis();
     }
-  }, [fen, isReviewMode, runPostGameAnalysis]);
+  }, [fen, forcedResult, isReviewMode, runPostGameAnalysis]);
 
   // Keep the advantage bar reactive without slowing down the bot turn.
   useEffect(() => {
-    if (!authUser || isReviewMode || analysisPly) {
+    if (!authUser || isReviewMode || analysisPly || forcedResult) {
       return;
     }
-    if (botThinking || isReplaying || gameRef.current.turn() !== "w") {
+    if (botThinking || isReplaying || gameRef.current.turn() !== playerSide) {
       return;
     }
 
     let cancelled = false;
-    void stockfishClient
+    void liveEvalStockfishClient
       .analyzePosition({
         fen: gameRef.current.fen(),
         depth: 8,
@@ -785,11 +1396,27 @@ export function ChessApp() {
     return () => {
       cancelled = true;
     };
-  }, [analysisPly, authUser, botThinking, fen, isReplaying, isReviewMode]);
+  }, [analysisPly, authUser, botThinking, fen, forcedResult, isReplaying, isReviewMode, playerSide]);
+
+  useEffect(() => {
+    if (gameRef.current.isGameOver() || forcedResult || isUnlimitedTime) {
+      return;
+    }
+
+    if (clockState.whiteMs <= 0 || clockState.blackMs <= 0) {
+      const whiteTimedOut = clockState.whiteMs <= 0;
+      const winnerSide: "w" | "b" = whiteTimedOut ? "b" : "w";
+      const playerWon = winnerSide === playerSide;
+      setForcedResult(playerWon ? "win" : "loss");
+      setGameResult(playerWon ? "win" : "loss");
+      setError(whiteTimedOut ? "Temps ecoule: les blancs ont perdu au temps." : "Temps ecoule: les noirs ont perdu au temps.");
+      return;
+    }
+  }, [clockState.blackMs, clockState.whiteMs, forcedResult, isUnlimitedTime, playerSide]);
 
   useEffect(() => {
     const game = gameRef.current;
-    if (!authUser || analysisPly || isReplaying || game.isGameOver() || game.turn() !== "b" || isReviewMode) {
+    if (!authUser || analysisPly || isReplaying || game.isGameOver() || game.turn() !== botSide || isReviewMode || forcedResult) {
       return;
     }
 
@@ -812,7 +1439,7 @@ export function ChessApp() {
           });
         }
 
-        const analysisPromise = stockfishClient.analyzePosition({
+        const analysisPromise = liveEvalStockfishClient.analyzePosition({
           fen: game.fen(),
           depth: config.depth,
           movetime: config.movetime,
@@ -829,7 +1456,7 @@ export function ChessApp() {
           })
         ]);
 
-        if (cancelled || gameRef.current.turn() !== "b" || currentTurnId !== botTurnIdRef.current) {
+        if (cancelled || gameRef.current.turn() !== botSide || currentTurnId !== botTurnIdRef.current) {
           return;
         }
 
@@ -843,7 +1470,7 @@ export function ChessApp() {
         const bestMove = best?.bestMove ?? "";
 
         if (!best) {
-          stockfishClient.stopCurrentSearch();
+          liveEvalStockfishClient.stopCurrentSearch();
           if (ENGINE_DEBUG) {
             console.warn("[BOT] timeout fallback", { turnId: currentTurnId, timeoutMs });
           }
@@ -878,7 +1505,7 @@ export function ChessApp() {
             ? (fallback.promotion as "q" | "r" | "b" | "n")
             : undefined;
 
-        if (fallback && gameRef.current.turn() === "b") {
+        if (fallback && gameRef.current.turn() === botSide) {
           makeMove({ from: fallback.from, to: fallback.to, promotion: fallbackPromotion }, true);
         } else {
           setError(err instanceof Error ? err.message : "Erreur IA.");
@@ -895,7 +1522,22 @@ export function ChessApp() {
     return () => {
       cancelled = true;
     };
-  }, [analysisPly, authUser, botElo, fen, isReplaying, isReviewMode, makeMove]);
+  }, [analysisPly, authUser, botElo, botSide, fen, forcedResult, isReplaying, isReviewMode, makeMove]);
+
+  useEffect(() => {
+    if (!premove || !authUser || analysisPly || isReviewMode || botThinking || forcedResult || gameRef.current.turn() !== playerSide) {
+      return;
+    }
+
+    const timeout = window.setTimeout(() => {
+      const played = makeMove(premove);
+      if (!played) {
+        setPremove(null);
+      }
+    }, 40);
+
+    return () => window.clearTimeout(timeout);
+  }, [analysisPly, authUser, botThinking, forcedResult, isReviewMode, makeMove, premove, fen, playerSide]);
 
   const handlePromotion = useCallback(
     (piece: "q" | "r" | "b" | "n") => {
@@ -912,39 +1554,62 @@ export function ChessApp() {
     gameRef.current = new Chess();
     finalizedRef.current = false;
     setAnalysis([]);
+    setActionableReport(null);
     setAnalysisProgress(null);
+    setAnalysisStage("idle");
     setAnalysisPly(null);
     setAnalysisPreviewMode("played");
     setPromotion(null);
     setSelectedSquare(null);
     setTargetHints([]);
+    setPremove(null);
     setIsReplaying(false);
     setShowInsights(false);
     setShowEndFx(false);
     setGameResult(null);
+    setForcedResult(null);
     setReviewGame(null);
     setReviewPly(0);
+    setLiveGameId(null);
+    setLiveReconnectToken(null);
+    setLiveSyncState("idle");
+    setClockState(buildInitialClock(timeControl));
     setBestMoveCoach(null);
     setActiveSection("play");
     refreshState();
-  }, [refreshState]);
+  }, [refreshState, timeControl]);
 
-  const handleNewGame = useCallback(() => {
+  const handleNewGame = useCallback(async () => {
     resetBoardState();
     playSound("start");
-  }, [resetBoardState]);
+    try {
+      await createLiveSession();
+    } catch {
+      setLiveSyncState("error");
+    }
+  }, [createLiveSession, resetBoardState]);
 
-  const handleRestartCurrentGame = useCallback(() => {
+  const handleRestartCurrentGame = useCallback(async () => {
     resetBoardState();
     playSound("start");
-  }, [resetBoardState]);
+    try {
+      await createLiveSession();
+    } catch {
+      setLiveSyncState("error");
+    }
+  }, [createLiveSession, resetBoardState]);
 
-  const handleCancelCurrentGame = useCallback(() => {
+  const handleCancelCurrentGame = useCallback(async () => {
     resetBoardState();
     setLastReplayMoves([]);
     setError(null);
     window.localStorage.removeItem(ACTIVE_GAME_KEY);
-  }, [resetBoardState]);
+    try {
+      await createLiveSession();
+    } catch {
+      setLiveSyncState("error");
+    }
+  }, [createLiveSession, resetBoardState]);
 
   const handleReplay = useCallback(async () => {
     if (botThinking) {
@@ -1006,6 +1671,25 @@ export function ChessApp() {
       setError(err instanceof Error ? err.message : "Impossible de mettre a jour l'ELO.");
     }
   }, [eloInput]);
+
+  const handleApplyCustomTimeControl = useCallback(() => {
+    const minutes = Number(customMinutesInput);
+    const incrementSeconds = Number(customIncrementInput);
+    if (!Number.isFinite(minutes) || !Number.isFinite(incrementSeconds)) {
+      setError("Temps personnalise invalide.");
+      return;
+    }
+
+    const next: TimeControl = {
+      preset: "custom",
+      initialMs: Math.max(60_000, Math.min(7_200_000, Math.round(minutes * 60_000))),
+      incrementMs: Math.max(0, Math.min(30_000, Math.round(incrementSeconds * 1000)))
+    };
+
+    setTimeControl(next);
+    setClockState(buildInitialClock(next));
+    setError(null);
+  }, [customIncrementInput, customMinutesInput]);
 
   const handleOpenAnalysis = useCallback(() => {
     if (!scopedAnalysis.length && !analysisProgress) {
@@ -1188,13 +1872,56 @@ export function ChessApp() {
       styles[lastMove.to] = { background: "rgba(245, 158, 11, 0.30)" };
     }
 
+    if (premove) {
+      styles[premove.from] = { background: "rgba(168, 85, 247, 0.30)" };
+      styles[premove.to] = { background: "rgba(168, 85, 247, 0.30)" };
+    }
+
     return styles;
-  }, [analysisPly, analysisPreviewMode, analysisSource, isReviewMode, moves, reviewGame, reviewPly, selectedSquare, targetHints]);
+  }, [analysisPly, analysisPreviewMode, analysisSource, isReviewMode, moves, premove, reviewGame, reviewPly, selectedSquare, targetHints]);
 
   const totalGames = history.length;
   const wins = history.filter((game) => game.result === "win").length;
   const losses = history.filter((game) => game.result === "loss").length;
   const draws = history.filter((game) => game.result === "draw").length;
+  const weeklyGames = useMemo(() => {
+    const threshold = Date.now() - 7 * 24 * 60 * 60 * 1000;
+    return history.filter((entry) => new Date(entry.createdAt).getTime() >= threshold);
+  }, [history]);
+  const monthlyGames = useMemo(() => {
+    const threshold = Date.now() - 30 * 24 * 60 * 60 * 1000;
+    return history.filter((entry) => new Date(entry.createdAt).getTime() >= threshold);
+  }, [history]);
+  const recurringErrors = useMemo(() => {
+    const counters: Record<string, number> = {
+      opening: 0,
+      tactique: 0,
+      finale: 0,
+      temps: 0
+    };
+
+    for (const game of history) {
+      for (const row of game.analysis ?? []) {
+        if (row.quality === "mistake" || row.quality === "blunder" || row.quality === "miss") {
+          if (row.gamePhase === "opening") {
+            counters.opening += 1;
+          } else if (row.gamePhase === "endgame") {
+            counters.finale += 1;
+          } else {
+            counters.tactique += 1;
+          }
+        }
+      }
+    }
+
+    if (history.some((entry) => entry.result === "loss")) {
+      counters.temps = Math.max(0, Math.round(losses * 0.3));
+    }
+
+    return Object.entries(counters)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 3);
+  }, [history, losses]);
 
   const selectedTimelinePly = useMemo(() => {
     const fallback = scopedAnalysis[0]?.ply ?? 1;
@@ -1229,30 +1956,51 @@ export function ChessApp() {
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") {
-        return;
-      }
-      if (!isReviewMode && !analysisPly) {
-        return;
-      }
-
       const target = event.target as HTMLElement | null;
       const tag = target?.tagName.toLowerCase();
       if (tag === "input" || tag === "textarea" || tag === "select" || target?.isContentEditable) {
         return;
       }
 
-      event.preventDefault();
-      if (event.key === "ArrowLeft") {
-        handleReviewPrevious();
-      } else {
-        handleReviewNext();
+      if (event.key === "Escape" && premove) {
+        setPremove(null);
+        return;
+      }
+
+      if ((event.key === "ArrowLeft" || event.key === "ArrowRight") && (isReviewMode || analysisPly)) {
+        event.preventDefault();
+        if (event.key === "ArrowLeft") {
+          handleReviewPrevious();
+        } else {
+          handleReviewNext();
+        }
+        return;
+      }
+
+      if (event.key.toLowerCase() === "u" && coachMode && !isReviewMode && !analysisPly) {
+        event.preventDefault();
+        const game = gameRef.current;
+        if (!game.history().length || botThinking) {
+          return;
+        }
+        game.undo();
+        if (game.turn() === botSide && game.history().length) {
+          game.undo();
+        }
+        setAnalysis([]);
+        setAnalysisPly(null);
+        setAnalysisPreviewMode("played");
+        setPremove(null);
+        finalizedRef.current = false;
+        setForcedResult(null);
+        setGameResult(null);
+        refreshState();
       }
     };
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [analysisPly, handleReviewNext, handleReviewPrevious, isReviewMode]);
+  }, [analysisPly, botSide, botThinking, coachMode, handleReviewNext, handleReviewPrevious, isReviewMode, premove, refreshState]);
 
   const handleTimelineSelect = useCallback(
     (ply: number) => {
@@ -1369,10 +2117,42 @@ export function ChessApp() {
               <>
                 <div className={clsx("play-layout", (isReviewMode || Boolean(analysisPly)) && "play-layout-review")}>
                   <div className="board-zone board-zone-play">
+                    {timeControl.preset !== "unlimited" ? (
+                      <div className="clock-strip">
+                        <div className={clsx("clock-pill", clockState.active === "w" && "clock-pill-active")}>
+                          Blancs {formatClock(clockState.whiteMs)}
+                        </div>
+                        <div className={clsx("clock-pill", clockState.active === "b" && "clock-pill-active")}>
+                          Noirs {formatClock(clockState.blackMs)}
+                        </div>
+                        <div className="clock-meta">
+                          {formatTimeControlBadge(timeControl)}
+                        </div>
+                        <div className={clsx("clock-meta", "network-chip", networkClassName)}>
+                          Reseau: {networkLabel}
+                          {networkQuality.latencyMs !== null ? ` ${networkQuality.latencyMs}ms` : ""}
+                          {networkQuality.jitterMs !== null ? ` | jitter ${networkQuality.jitterMs}ms` : ""}
+                        </div>
+                        {coachMode && <div className="clock-meta">Raccourci: U pour annuler en entrainement</div>}
+                        {premove && <div className="clock-meta clock-meta-premove">Premove: {premove.from}-{premove.to}</div>}
+                      </div>
+                    ) : (
+                      <div className="clock-strip">
+                        <div className="clock-meta">Temps illimite</div>
+                        <div className={clsx("clock-meta", "network-chip", networkClassName)}>
+                          Reseau: {networkLabel}
+                          {networkQuality.latencyMs !== null ? ` ${networkQuality.latencyMs}ms` : ""}
+                          {networkQuality.jitterMs !== null ? ` | jitter ${networkQuality.jitterMs}ms` : ""}
+                        </div>
+                        {coachMode && <div className="clock-meta">Raccourci: U pour annuler en entrainement</div>}
+                        {premove && <div className="clock-meta clock-meta-premove">Premove: {premove.from}-{premove.to}</div>}
+                      </div>
+                    )}
                     <CapturedPieces title="Captures noires" pieces={capturedState.byBlack} score={capturedState.blackAdvantage} capturedColor="w" />
                     <div className="board-stage" ref={boardStageRef}>
                       <div
                         className="board-shell"
+                        data-testid="board-shell"
                         style={{ width: boardSize, height: boardSize }}
                         onDoubleClick={(event) => {
                           const target = event.target as HTMLElement;
@@ -1388,7 +2168,7 @@ export function ChessApp() {
                           boardWidth={boardSize}
                           onPieceDrop={handlePlayerDrop}
                           onSquareClick={isReviewMode || Boolean(analysisPly) ? undefined : handleSquareSelection}
-                          boardOrientation="white"
+                          boardOrientation={currentPlayerColor}
                           customSquareStyles={squareStyles}
                           animationDuration={210}
                           arePiecesDraggable={!isReviewMode && !analysisPly && !botThinking && !gameRef.current.isGameOver() && !isReplaying}
@@ -1433,7 +2213,7 @@ export function ChessApp() {
                         <div className="footer-actions">
                           {analysisProgress && (
                             <span className="right-progress">
-                              Analyse: {analysisProgress.done}/{analysisProgress.total}
+                              Analyse ({analysisStage === "deep" ? "approfondie" : "rapide"}): {analysisProgress.done}/{analysisProgress.total}
                             </span>
                           )}
                           <button
@@ -1492,6 +2272,25 @@ export function ChessApp() {
                         })}
                       </div>
                     </div>
+
+                    {actionableReport && (
+                      <div className="history-card">
+                        <div className="history-head">
+                          <h4>Rapport coach (30s)</h4>
+                        </div>
+                        <div className="settings-grid">
+                          <div className="settings-row">
+                            <strong>Forces:</strong> {actionableReport.strengths[0]}
+                          </div>
+                          <div className="settings-row">
+                            <strong>Priorite 1:</strong> {actionableReport.priorities[0]}
+                          </div>
+                          <div className="settings-row">
+                            <strong>Exercice:</strong> {actionableReport.nextExercise}
+                          </div>
+                        </div>
+                      </div>
+                    )}
                   </>
                 )}
 
@@ -1529,34 +2328,58 @@ export function ChessApp() {
                 )}
 
                 {activeSection === "stats" && (
-                  <div className="stats-card">
-                    <h4>Statistiques</h4>
-                    <div className="stats-grid">
-                      <div className="stat-card">
-                        <span>Total</span>
-                        <strong>{totalGames}</strong>
-                      </div>
-                      <div className="stat-card">
-                        <span>Victoires</span>
-                        <strong>{wins}</strong>
-                      </div>
-                      <div className="stat-card">
-                        <span>Defaites</span>
-                        <strong>{losses}</strong>
-                      </div>
-                      <div className="stat-card">
-                        <span>Nuls</span>
-                        <strong>{draws}</strong>
+                  <>
+                    <div className="stats-card">
+                      <h4>Statistiques</h4>
+                      <div className="stats-grid">
+                        <div className="stat-card">
+                          <span>Total</span>
+                          <strong>{totalGames}</strong>
+                        </div>
+                        <div className="stat-card">
+                          <span>Victoires</span>
+                          <strong>{wins}</strong>
+                        </div>
+                        <div className="stat-card">
+                          <span>Defaites</span>
+                          <strong>{losses}</strong>
+                        </div>
+                        <div className="stat-card">
+                          <span>Nuls</span>
+                          <strong>{draws}</strong>
+                        </div>
+                        <div className="stat-card">
+                          <span>7 jours</span>
+                          <strong>{weeklyGames.length}</strong>
+                        </div>
+                        <div className="stat-card">
+                          <span>30 jours</span>
+                          <strong>{monthlyGames.length}</strong>
+                        </div>
                       </div>
                     </div>
-                  </div>
+
+                    <div className="history-card">
+                      <div className="history-head">
+                        <h4>Erreurs recurrentes</h4>
+                      </div>
+                      <div className="settings-grid">
+                        {recurringErrors.map(([label, count]) => (
+                          <div key={label} className="settings-row">
+                            {label}: {count}
+                          </div>
+                        ))}
+                        {!recurringErrors.length && <div className="settings-row">Pas assez de donnees pour l&apos;instant.</div>}
+                      </div>
+                    </div>
+                  </>
                 )}
 
                 {activeSection === "settings" && (
                   <>
                     <div className="settings-card settings-card-hero">
-                      <h4>Parametres de jeu</h4>
-                      <p className="settings-lead">Le bot suit automatiquement ton ELO pour garder un niveau adapte a ta progression.</p>
+                      <h4>Paramettre de jeu</h4>
+                      <p className="settings-lead">Prepare ta prochaine partie: couleur, temps et options d&apos;entrainement.</p>
                       <div className="settings-metrics">
                         <article className="settings-metric-card">
                           <span className="settings-metric-label">ELO joueur</span>
@@ -1565,6 +2388,23 @@ export function ChessApp() {
                         <article className="settings-metric-card">
                           <span className="settings-metric-label">ELO bot (auto)</span>
                           <strong className="settings-metric-value">{botElo}</strong>
+                        </article>
+                        <article className="settings-metric-card">
+                          <span className="settings-metric-label">Couleur joueur</span>
+                          <strong className="settings-metric-value" data-testid="settings-player-color-value">
+                            {currentPlayerColor === "white" ? "Blancs" : "Noirs"}
+                          </strong>
+                        </article>
+                        <article className="settings-metric-card">
+                          <span className="settings-metric-label">Sync live</span>
+                          <strong className="settings-metric-value">{liveSyncState}</strong>
+                        </article>
+                        <article className="settings-metric-card">
+                          <span className="settings-metric-label">Qualite reseau</span>
+                          <strong className="settings-metric-value">
+                            {networkLabel}
+                            {networkQuality.latencyMs !== null ? ` (${networkQuality.latencyMs}ms)` : ""}
+                          </strong>
                         </article>
                       </div>
 
@@ -1583,12 +2423,42 @@ export function ChessApp() {
                           />
                         </label>
 
+                        <div className="settings-grid">
+                          <div className="settings-row">Couleur pour la prochaine partie</div>
+                          <div className="settings-action-grid">
+                            <button
+                              type="button"
+                              data-testid="settings-color-white"
+                              className={clsx("settings-action-btn", preferredPlayerColor === "white" && "settings-action-primary")}
+                              onClick={() => setPreferredPlayerColor("white")}
+                            >
+                              Blancs (defaut)
+                            </button>
+                            <button
+                              type="button"
+                              data-testid="settings-color-black"
+                              className={clsx("settings-action-btn", preferredPlayerColor === "black" && "settings-action-primary")}
+                              onClick={() => setPreferredPlayerColor("black")}
+                            >
+                              Noirs
+                            </button>
+                            <button
+                              type="button"
+                              data-testid="settings-color-random"
+                              className={clsx("settings-action-btn", preferredPlayerColor === "random" && "settings-action-primary")}
+                              onClick={() => setPreferredPlayerColor("random")}
+                            >
+                              Aleatoire
+                            </button>
+                          </div>
+                        </div>
+
                         <div className="settings-action-grid">
                           <button type="button" className="settings-action-btn settings-action-primary" onClick={handleSetInitialElo}>
                             Appliquer ELO
                           </button>
-                          <button type="button" className="settings-action-btn" onClick={handleNewGame}>
-                            Restart
+                          <button type="button" className="settings-action-btn settings-action-primary" onClick={handleNewGame}>
+                            Lancer une nouvelle partie
                           </button>
                           <button type="button" className="settings-action-btn" onClick={handleOpenAnalysis}>
                             Analyse
@@ -1606,6 +2476,69 @@ export function ChessApp() {
                           <button type="button" className="settings-action-btn" onClick={() => setIsDark((value) => !value)}>
                             {isDark ? "Mode clair" : "Mode sombre"}
                           </button>
+                          <button type="button" className="settings-action-btn" onClick={() => setCoachMode((value) => !value)}>
+                            Coach live: {coachMode ? "ON" : "OFF"}
+                          </button>
+                        </div>
+
+                        <div className="settings-action-grid">
+                          {STANDARD_TIME_PRESETS.map((presetKey) => {
+                            const preset = TIME_CONTROL_PRESETS[presetKey];
+                            return (
+                            <button
+                              key={preset.preset}
+                              type="button"
+                              className={clsx("settings-action-btn", timeControl.preset === preset.preset && "settings-action-primary")}
+                              onClick={() => {
+                                setTimeControl(preset);
+                                setClockState(buildInitialClock(preset));
+                              }}
+                            >
+                              {preset.preset === "unlimited"
+                                ? "Temps illimite"
+                                : `${preset.preset.toUpperCase()} (${Math.floor(preset.initialMs / 60000)}+${Math.floor(preset.incrementMs / 1000)})`}
+                            </button>
+                            );
+                          })}
+                        </div>
+
+                        <div className="settings-grid">
+                          <div className="settings-row">Temps personnalise (minutes + increment secondes)</div>
+                          <div className="settings-action-grid">
+                            <label className="settings-input-wrap" htmlFor="custom-minutes-input">
+                              <span>Minutes</span>
+                              <input
+                                id="custom-minutes-input"
+                                type="number"
+                                min={1}
+                                max={120}
+                                step={1}
+                                className="settings-input"
+                                value={customMinutesInput}
+                                onChange={(event) => setCustomMinutesInput(event.target.value)}
+                              />
+                            </label>
+                            <label className="settings-input-wrap" htmlFor="custom-increment-input">
+                              <span>Increment (s)</span>
+                              <input
+                                id="custom-increment-input"
+                                type="number"
+                                min={0}
+                                max={30}
+                                step={1}
+                                className="settings-input"
+                                value={customIncrementInput}
+                                onChange={(event) => setCustomIncrementInput(event.target.value)}
+                              />
+                            </label>
+                            <button
+                              type="button"
+                              className={clsx("settings-action-btn", timeControl.preset === "custom" && "settings-action-primary")}
+                              onClick={handleApplyCustomTimeControl}
+                            >
+                              Appliquer temps perso ({Math.max(1, Number(customMinutesInput) || 1)}+{Math.max(0, Number(customIncrementInput) || 0)})
+                            </button>
+                          </div>
                         </div>
                       </div>
                     </div>
