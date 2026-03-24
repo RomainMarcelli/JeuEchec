@@ -1,0 +1,4 @@
+interface:
+  display_name: "Echec UI Polish"
+  short_description: "Apply premium responsive UI patterns for the chess app."
+  default_prompt: "Improve UI/UX design for this chess app while preserving functionality."

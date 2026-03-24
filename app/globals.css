@@ -1,0 +1,156 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* Core theme tokens used by the entire app. */
+:root {
+  --bg-main: #eff6ff;
+  --bg-panel: #f8fbff;
+  --text-main: #0f1f35;
+  --text-soft: #4a6077;
+  --border: #ccdae9;
+  --accent: #0284c7;
+  --accent-strong: #0369a1;
+  --success: #16a34a;
+  --warn: #d97706;
+  --danger: #dc2626;
+}
+
+.dark {
+  --bg-main: #050d18;
+  --bg-panel: #0f1a2d;
+  --text-main: #e7eef8;
+  --text-soft: #99aec8;
+  --border: #21344d;
+  --accent: #38bdf8;
+  --accent-strong: #0ea5e9;
+  --success: #22c55e;
+  --warn: #f97316;
+  --danger: #f87171;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  min-height: 100%;
+}
+
+body {
+  font-family: "Avenir Next", "Trebuchet MS", "Segoe UI", sans-serif;
+  background:
+    radial-gradient(circle at 10% 12%, rgba(14, 165, 233, 0.18), transparent 32%),
+    radial-gradient(circle at 90% 0%, rgba(2, 132, 199, 0.2), transparent 37%),
+    linear-gradient(155deg, var(--bg-main), color-mix(in srgb, var(--bg-main) 76%, #1d4ed8 24%));
+  color: var(--text-main);
+}
+
+/* Shared surface style for app cards and side panels. */
+.panel {
+  background: color-mix(in srgb, var(--bg-panel) 86%, #ffffff 14%);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  box-shadow: 0 16px 30px -20px rgba(8, 47, 73, 0.58);
+}
+
+.app-shell {
+  position: relative;
+}
+
+.topbar {
+  border: 1px solid color-mix(in srgb, var(--border) 65%, var(--accent) 35%);
+  border-radius: 16px;
+  background:
+    linear-gradient(135deg, color-mix(in srgb, var(--bg-panel) 88%, #ffffff 12%), color-mix(in srgb, var(--bg-panel) 72%, var(--accent) 28%));
+  padding: 1rem;
+  box-shadow: 0 16px 26px -18px rgba(2, 132, 199, 0.55);
+}
+
+.topbar-title {
+  letter-spacing: 0.01em;
+}
+
+.topbar-sub {
+  color: var(--text-soft);
+}
+
+.play-panel {
+  border-color: color-mix(in srgb, var(--border) 70%, var(--accent) 30%);
+}
+
+.side-panel {
+  background: color-mix(in srgb, var(--bg-panel) 85%, #ffffff 15%);
+}
+
+.side-section-title {
+  letter-spacing: 0.01em;
+}
+
+.scroll-surface {
+  background: color-mix(in srgb, var(--bg-panel) 80%, #ffffff 20%);
+}
+
+.stat-card {
+  border: 1px solid color-mix(in srgb, var(--border) 78%, var(--accent) 22%);
+  border-radius: 12px;
+  padding: 0.45rem 0.6rem;
+  background: color-mix(in srgb, var(--bg-panel) 78%, var(--accent) 22%);
+}
+
+.capsule {
+  border-color: color-mix(in srgb, var(--border) 70%, var(--accent) 30%);
+}
+
+.action-btn {
+  border: 1px solid color-mix(in srgb, var(--accent) 70%, #ffffff 30%);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 80%, #38bdf8 20%), color-mix(in srgb, var(--accent-strong) 88%, #0b5f80 12%));
+}
+
+.action-btn:hover {
+  filter: brightness(1.05);
+}
+
+.ghost-btn {
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--bg-panel) 90%, #ffffff 10%);
+}
+
+.status-pill {
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--border) 80%, var(--accent) 20%);
+  padding: 0.2rem 0.6rem;
+  font-size: 0.78rem;
+  color: var(--text-soft);
+  background: color-mix(in srgb, var(--bg-panel) 80%, var(--accent) 20%);
+}
+
+.panel button {
+  transition: all 0.18s ease;
+}
+
+.panel button:hover {
+  transform: translateY(-1px);
+}
+
+.quality-best,
+.quality-brilliant {
+  color: var(--success);
+}
+
+.quality-excellent,
+.quality-good {
+  color: var(--accent);
+}
+
+.quality-inaccuracy {
+  color: var(--warn);
+}
+
+.quality-mistake,
+.quality-blunder {
+  color: var(--danger);
+}

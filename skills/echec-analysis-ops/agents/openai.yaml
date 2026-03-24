@@ -1,0 +1,4 @@
+interface:
+  display_name: "Echec Analysis Ops"
+  short_description: "Improve post-game analysis quality and move labeling."
+  default_prompt: "Enhance post-game analysis logic and move classifications for chess training."

@@ -1,0 +1,13 @@
+node_modules
+.next
+.next-buildcheck
+dist
+coverage
+*.log
+*.tsbuildinfo
+.env
+.env.local
+data/echec.db
+data/echec.db-journal
+data/echec.db-wal
+data/echec.db-shm

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Stockfish Recovery"
+  short_description: "Fix Stockfish worker and wasm runtime issues."
+  default_prompt: "Diagnose and fix Stockfish worker or wasm issues in this chess app."
