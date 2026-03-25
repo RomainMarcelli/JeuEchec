@@ -1,6 +1,7 @@
 import { Chess, Move, Square } from "chess.js";
 import { analysisStockfishClient } from "@/lib/stockfish/client";
 import { classifyMove, isSevereMistake, qualityLabel, tacticalThemeLabel } from "@/lib/chess/classification";
+import { buildBookPlySet } from "@/lib/openings";
 import { GamePhase, MoveAnalysis, TacticalTheme } from "@/lib/types";
 
 // Configuration contract for post-game analysis.
@@ -8,6 +9,7 @@ interface AnalyzeGameParams {
   moves: Move[];
   depth?: number;
   movetime?: number;
+  playerElo?: number;
   onProgress?: (done: number, total: number) => void;
 }
 
@@ -17,6 +19,7 @@ interface AnalyzeGameStagedParams {
   quickMovetime?: number;
   deepDepth?: number;
   deepMovetime?: number;
+  playerElo?: number;
   onProgress?: (done: number, total: number) => void;
   onStage?: (stage: "quick" | "deep", rows: MoveAnalysis[]) => void;
 }
@@ -29,6 +32,8 @@ interface AnalyzeMoveInput {
   side: "w" | "b";
   depth: number;
   movetime: number;
+  playerElo?: number;
+  isBookMove?: boolean;
 }
 
 interface ThreatInfo {
@@ -368,6 +373,12 @@ function buildExplainer(move: MoveAnalysis): string {
   if (move.quality === "brilliant") {
     return `${bestMoveText} Coup brillant: tu trouves une ressource tactique difficile et forces l'adversaire a defendre.`.trim();
   }
+  if (move.quality === "book") {
+    return "Coup theorique: cette suite fait partie des lignes d'ouverture reconnues.";
+  }
+  if (move.quality === "great") {
+    return `${bestMoveText} Tres bon coup: choix tres precis qui garde toute la pression et limite fortement les reponses adverses.`.trim();
+  }
   if (move.quality === "excellent") {
     return `${bestMoveText} Excellent coup: meme sans etre unique, il conserve un avantage clair et des pieces actives.`.trim();
   }
@@ -400,7 +411,7 @@ function buildExplainer(move: MoveAnalysis): string {
 }
 
 async function analyzeSingleMove(input: AnalyzeMoveInput): Promise<MoveAnalysis> {
-  const { move, index, fenBefore, fenAfter, side, depth, movetime } = input;
+  const { move, index, fenBefore, fenAfter, side, depth, movetime, playerElo, isBookMove = false } = input;
 
   const best = await analysisStockfishClient.analyzePosition({
     fen: fenBefore,
@@ -422,15 +433,18 @@ async function analyzeSingleMove(input: AnalyzeMoveInput): Promise<MoveAnalysis>
   const playedEval = -normalizeEval(playedEvalRaw.scoreCp, playedEvalRaw.mate);
   const delta = Math.max(0, bestEval - playedEval);
   const moveUci = toUci(move);
-  const quality = classifyMove({
+  const classifiedQuality = classifyMove({
     delta,
     isBestMove: moveUci === best.bestMove,
     bestEval,
     playedEval,
     side,
     fenBefore,
-    fenAfter
+    fenAfter,
+    playerElo
   });
+  // Marque explicitement les coups theoriques pour reproduire la categorie "Book".
+  const quality = isBookMove ? "book" : classifiedQuality;
 
   const themes = detectMoveThemes(fenBefore, fenAfter, moveUci, side, delta);
 
@@ -459,9 +473,11 @@ async function analyzeSingleMove(input: AnalyzeMoveInput): Promise<MoveAnalysis>
   return row;
 }
 
-export async function analyzeGame({ moves, depth = 14, movetime = 260, onProgress }: AnalyzeGameParams): Promise<MoveAnalysis[]> {
+export async function analyzeGame({ moves, depth = 14, movetime = 260, playerElo, onProgress }: AnalyzeGameParams): Promise<MoveAnalysis[]> {
   const analysis: MoveAnalysis[] = [];
   const replay = new Chess();
+  // Pre-calcule une seule fois les demi-coups de theorie depuis l'historique SAN.
+  const bookPlies = buildBookPlySet(moves.map((move) => move.san));
 
   for (let i = 0; i < moves.length; i += 1) {
     const move = moves[i];
@@ -482,7 +498,9 @@ export async function analyzeGame({ moves, depth = 14, movetime = 260, onProgres
       fenAfter,
       side,
       depth,
-      movetime
+      movetime,
+      playerElo,
+      isBookMove: bookPlies.has(i + 1)
     });
 
     analysis.push(row);
@@ -498,6 +516,7 @@ export async function analyzeGameStaged({
   quickMovetime = 90,
   deepDepth = 15,
   deepMovetime = 220,
+  playerElo,
   onProgress,
   onStage
 }: AnalyzeGameStagedParams): Promise<{ quick: MoveAnalysis[]; deep: MoveAnalysis[]; final: MoveAnalysis[] }> {
@@ -505,10 +524,14 @@ export async function analyzeGameStaged({
     moves,
     depth: quickDepth,
     movetime: quickMovetime,
+    playerElo,
     onProgress: (done, total) => onProgress?.(Math.floor((done / total) * 0.6 * total), total)
   });
 
   onStage?.("quick", quick);
+
+  // Conserve le meme masque "book" entre passe rapide et passe profonde.
+  const bookPlies = buildBookPlySet(moves.map((move) => move.san));
 
   const deep = [...quick];
   const replay = new Chess();
@@ -531,7 +554,9 @@ export async function analyzeGameStaged({
         fenAfter,
         side,
         depth: deepDepth,
-        movetime: deepMovetime
+        movetime: deepMovetime,
+        playerElo,
+        isBookMove: bookPlies.has(i + 1)
       });
     }
 
@@ -612,7 +637,7 @@ export function buildActionableReport(analysis: MoveAnalysis[]): {
   if ((byQuality.Brillant ?? 0) > 0) {
     strengths.push("Tu trouves des ressources tactiques difficiles quand la position devient concrete.");
   }
-  if ((byQuality["Meilleur coup"] ?? 0) + (byQuality.Excellent ?? 0) >= Math.max(4, Math.floor(analysis.length * 0.35))) {
+  if ((byQuality["Meilleur coup"] ?? 0) + (byQuality["Tres bon coup"] ?? 0) + (byQuality.Excellent ?? 0) >= Math.max(4, Math.floor(analysis.length * 0.35))) {
     strengths.push("Tes coups de base sont solides: tu gardes souvent une structure saine.");
   }
   if (!strengths.length) {

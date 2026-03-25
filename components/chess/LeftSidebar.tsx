@@ -3,7 +3,7 @@
 import clsx from "clsx";
 import { type ReactNode } from "react";
 
-export type AppSection = "play" | "analysis" | "games" | "stats" | "settings";
+export type AppSection = "play" | "analysis" | "games" | "stats" | "settings" | "account";
 
 interface LeftSidebarProps {
   active: AppSection;
@@ -67,6 +67,18 @@ const menuItems: MenuItem[] = [
     icon: (
       <svg viewBox="0 0 24 24" aria-hidden className="menu-icon-svg">
         <path d="M19.4 13a7.9 7.9 0 0 0 .1-1 7.9 7.9 0 0 0-.1-1l2.1-1.6-2-3.5-2.5 1a7.9 7.9 0 0 0-1.7-1L13 2h-4l-.6 2.9a7.9 7.9 0 0 0-1.7 1l-2.5-1-2 3.5L4.3 11a7.9 7.9 0 0 0-.1 1 7.9 7.9 0 0 0 .1 1L2.2 14.6l2 3.5 2.5-1a7.9 7.9 0 0 0 1.7 1L9 22h4l.6-2.9a7.9 7.9 0 0 0 1.7-1l2.5 1 2-3.5-2.1-1.6zM11 15a3 3 0 1 1 0-6 3 3 0 0 1 0 6z" fill="currentColor" />
+      </svg>
+    )
+  },
+  {
+    key: "account",
+    label: "Compte",
+    icon: (
+      <svg viewBox="0 0 24 24" aria-hidden className="menu-icon-svg">
+        <path
+          fill="currentColor"
+          d="M12 12a4.5 4.5 0 1 0-4.5-4.5A4.5 4.5 0 0 0 12 12zm0 2.2c-4 0-7.2 2-7.2 4.5V21h14.4v-2.3c0-2.5-3.2-4.5-7.2-4.5z"
+        />
       </svg>
     )
   }

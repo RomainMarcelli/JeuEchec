@@ -18,6 +18,7 @@ type RealtimeOutboundEvent =
 export class RealtimeClient {
   private socket: WebSocket | null = null;
   private listeners = new Set<(event: RealtimeEvent) => void>();
+  private connectedGameId: string | null = null;
 
   private emit(event: RealtimeEvent): void {
     for (const listener of this.listeners) {
@@ -30,10 +31,20 @@ export class RealtimeClient {
       return;
     }
 
+    if (this.connectedGameId === gameId && this.socket && (this.socket.readyState === WebSocket.OPEN || this.socket.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+
     this.disconnect();
     this.emit({ type: "connection_state", state: "connecting" });
 
-    const url = process.env.NEXT_PUBLIC_REALTIME_URL ?? "ws://localhost:3010";
+    const url = process.env.NEXT_PUBLIC_REALTIME_URL?.trim();
+    if (!url) {
+      this.emit({ type: "connection_state", state: "disconnected" });
+      return;
+    }
+
+    this.connectedGameId = gameId;
     this.socket = new WebSocket(url);
 
     this.socket.onopen = () => {
@@ -81,6 +92,7 @@ export class RealtimeClient {
       this.socket.close();
       this.socket = null;
     }
+    this.connectedGameId = null;
     this.emit({ type: "connection_state", state: "disconnected" });
   }
 }

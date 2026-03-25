@@ -7,6 +7,25 @@ import { LiveGameState, TimeControl } from "@/lib/types";
 
 export const runtime = "nodejs";
 
+function parseStoredMoves(raw: string): string[] {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (Array.isArray(parsed)) {
+      return parsed.filter((value): value is string => typeof value === "string");
+    }
+  } catch {
+    // Compatibility fallback for older local rows.
+  }
+
+  if (!raw) {
+    return [];
+  }
+  return raw
+    .split(/[,\s]+/)
+    .map((value) => value.trim())
+    .filter((value) => value.length >= 4);
+}
+
 export async function POST(request: NextRequest, { params }: { params: Promise<{ gameId: string }> }) {
   try {
     const user = await getSessionUser(request);
@@ -93,7 +112,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       playerColor: row.playerColor,
       timeControl: storedTimeControl as TimeControl,
       fen: row.fen,
-      moves: JSON.parse(row.moves),
+      moves: parseStoredMoves(row.moves),
       clockWhiteMs: authoritativeClock.clockWhiteMs,
       clockBlackMs: authoritativeClock.clockBlackMs,
       turn: row.turn,
@@ -104,6 +123,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
 
     return NextResponse.json({ game });
   } catch (error) {
+    console.error("[api/v1/games/:gameId/reconnect] unexpected error", error);
     return NextResponse.json(
       {
         message: "Impossible de restaurer la partie.",

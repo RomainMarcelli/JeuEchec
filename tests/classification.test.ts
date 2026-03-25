@@ -32,7 +32,8 @@ describe("lib/chess/classification", () => {
       fenAfter: "4k3/8/8/8/8/8/8/4K3 b - - 0 1"
     };
 
-    expect(classifyMove({ ...base, delta: 10 })).toBe("excellent");
+    expect(classifyMove({ ...base, delta: 10 })).toBe("great");
+    expect(classifyMove({ ...base, delta: 24 })).toBe("excellent");
     expect(classifyMove({ ...base, delta: 50 })).toBe("good");
     expect(classifyMove({ ...base, delta: 120 })).toBe("inaccuracy");
     expect(classifyMove({ ...base, delta: 250 })).toBe("mistake");
@@ -41,10 +42,26 @@ describe("lib/chess/classification", () => {
     expect(classifyMove({ ...base, delta: 5, isBestMove: true })).toBe("best");
   });
 
+  it("adapte legerement les seuils selon l'ELO joueur", () => {
+    const base = {
+      isBestMove: false,
+      bestEval: 40,
+      playedEval: 35,
+      side: "w" as const,
+      fenBefore: "4k3/8/8/8/8/8/8/4K3 w - - 0 1",
+      fenAfter: "4k3/8/8/8/8/8/8/4K3 b - - 0 1"
+    };
+
+    expect(classifyMove({ ...base, delta: 100, playerElo: 600 })).toBe("good");
+    expect(classifyMove({ ...base, delta: 100, playerElo: 2400 })).toBe("inaccuracy");
+  });
+
   it("mappe les labels lisibles", () => {
     expect(qualityLabel("best")).toBe("Meilleur coup");
+    expect(qualityLabel("great")).toBe("Tres bon coup");
     expect(qualityLabel("excellent")).toBe("Excellent");
     expect(qualityLabel("good")).toBe("Bon");
+    expect(qualityLabel("book")).toBe("Theorie");
     expect(qualityLabel("inaccuracy")).toBe("Imprecision");
     expect(qualityLabel("mistake")).toBe("Erreur");
     expect(qualityLabel("blunder")).toBe("Gaffe");

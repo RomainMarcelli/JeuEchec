@@ -1,6 +1,7 @@
 // Shared domain types used by UI, API routes and analysis pipeline.
 export type GameResult = "win" | "loss" | "draw";
-export type MoveQuality = "best" | "excellent" | "good" | "inaccuracy" | "mistake" | "blunder" | "brilliant" | "miss";
+// "book" represente un coup theorique d'ouverture affiche a part dans le resume.
+export type MoveQuality = "best" | "great" | "excellent" | "good" | "book" | "inaccuracy" | "mistake" | "blunder" | "brilliant" | "miss";
 export type AnalysisScope = "player" | "all";
 export type GamePhase = "opening" | "middlegame" | "endgame";
 export type TacticalTheme = "fork" | "pin" | "skewer" | "hanging_piece" | "exposed_king" | "overload";

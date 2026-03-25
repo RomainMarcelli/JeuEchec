@@ -99,4 +99,15 @@ wss.on("connection", (socket) => {
   });
 });
 
-console.info(`[Realtime] WebSocket server listening on ws://localhost:${port}`);
+wss.on("listening", () => {
+  console.info(`[Realtime] WebSocket server listening on ws://localhost:${port}`);
+});
+
+wss.on("error", (error) => {
+  if (error && error.code === "EADDRINUSE") {
+    console.warn(`[Realtime] port ${port} already in use. Reusing existing realtime server.`);
+    process.exit(0);
+  }
+  console.error("[Realtime] server error", error);
+  process.exit(1);
+});

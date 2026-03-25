@@ -4,6 +4,23 @@ const nextConfig: NextConfig = {
   reactStrictMode: true,
   // Allow alternate output dir when the default .next folder is locked by another process.
   distDir: process.env.NEXT_DIST_DIR || ".next",
+  webpack: (config, { dev }) => {
+    if (dev) {
+      config.watchOptions = {
+        ...config.watchOptions,
+        ignored: [
+          "**/node_modules/**",
+          "**/.git/**",
+          "**/.next/**",
+          "**/data/**/*.db",
+          "**/test-results/**",
+          "**/playwright-report/**",
+          "**/EchecRuntime/**/*.db"
+        ]
+      };
+    }
+    return config;
+  },
   async headers() {
     const securityHeaders = [
       { key: "X-Content-Type-Options", value: "nosniff" },

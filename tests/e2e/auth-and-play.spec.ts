@@ -33,16 +33,20 @@ test("paramettre de jeu: temps perso et couleur noirs", async ({ page }) => {
   const settingsRoot = page.locator(".settings-card-hero");
   await expect(settingsRoot).toBeVisible();
 
+  await page.getByRole("button", { name: "Modifier la configuration" }).click();
+  await expect(page.getByRole("dialog", { name: "Configuration de partie" })).toBeVisible();
   await page.getByTestId("settings-color-black").click();
-  await expect(page.getByTestId("settings-color-black")).toHaveClass(/settings-action-primary/);
+  await page.getByRole("button", { name: "Personnalise" }).click();
   await page.locator("#custom-minutes-input").fill("7");
   await page.locator("#custom-increment-input").fill("3");
-  await page.getByRole("button", { name: "Appliquer temps perso (7+3)" }).click();
-  await page.getByRole("button", { name: "Lancer une nouvelle partie" }).click();
+  await page.getByRole("button", { name: "Enregistrer" }).click();
+  await expect(page.locator("text=Parametre enregistre.")).toBeVisible();
+  await expect(page.locator("text=7+3")).toBeVisible();
+  await page.getByRole("button", { name: "Lancer la partie" }).click();
   await expect(page.locator("text=PERSO 7+3")).toBeVisible();
 
   await page.getByRole("button", { name: "Paramettre de jeu" }).click();
-  await expect(page.locator("text=Couleur joueur")).toBeVisible();
-  await expect(page.getByTestId("settings-color-black")).toHaveClass(/settings-action-primary/);
+  await expect(page.locator("text=Couleur choisie")).toBeVisible();
+  await expect(page.getByTestId("settings-player-color-value")).toHaveText("Noirs");
   await expect(page.locator("text=Erreur API")).toHaveCount(0);
 });

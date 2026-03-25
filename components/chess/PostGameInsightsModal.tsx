@@ -19,9 +19,11 @@ interface PostGameInsightsModalProps {
   onClose: () => void;
   onReplay: () => void;
   onNewGame: () => void;
+  onOpenBoardReview: () => void;
 }
 
-const QUALITY_ORDER: MoveQuality[] = ["brilliant", "best", "excellent", "good", "inaccuracy", "mistake", "blunder", "miss"];
+// Ordre proche du recap chess.com, avec labels entierement en francais.
+const QUALITY_ORDER: MoveQuality[] = ["brilliant", "great", "best", "excellent", "good", "book", "inaccuracy", "mistake", "miss", "blunder"];
 
 function resultTitle(result: GameResult | null): string {
   if (result === "win") {
@@ -46,7 +48,8 @@ export function PostGameInsightsModal({
   onViewChange,
   onClose,
   onReplay,
-  onNewGame
+  onNewGame,
+  onOpenBoardReview
 }: PostGameInsightsModalProps) {
   if (!open) {
     return null;
@@ -97,13 +100,16 @@ export function PostGameInsightsModal({
                       <span className="insight-label-icon">{quality.icon}</span>
                       <span>{quality.label}</span>
                     </span>
-                    <strong>{summary[quality.label] ?? 0}</strong>
+                    <strong className={quality.colorClass}>{summary[quality.label] ?? 0}</strong>
                   </div>
                 );
               })}
             </div>
 
             <div className="insights-actions">
+              <button type="button" className="action-btn rounded-xl px-3 py-2 text-sm font-semibold text-white" onClick={onOpenBoardReview}>
+                Voir la review
+              </button>
               <button type="button" className="action-btn rounded-xl px-3 py-2 text-sm font-semibold text-white" onClick={() => onViewChange("full")}>
                 Analyse complete
               </button>
@@ -120,6 +126,11 @@ export function PostGameInsightsModal({
         {view === "full" && (
           <div className="insights-body">
             <EvaluationChart analysis={analysis} />
+            <div className="insights-actions">
+              <button type="button" className="action-btn rounded-xl px-3 py-2 text-sm font-semibold text-white" onClick={onOpenBoardReview}>
+                Ouvrir la review sur l'echiquier
+              </button>
+            </div>
             <div className="insights-timeline">
               {analysis.map((row) => {
                 const quality = qualityPresentation(row.quality);

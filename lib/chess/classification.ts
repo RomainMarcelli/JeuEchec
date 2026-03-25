@@ -35,6 +35,7 @@ interface ClassificationInput {
   side: "w" | "b";
   fenBefore: string;
   fenAfter: string;
+  playerElo?: number;
 }
 
 function isBrilliantMove(input: ClassificationInput): boolean {
@@ -51,6 +52,13 @@ function isBrilliantMove(input: ClassificationInput): boolean {
   return lostMaterial >= 3 && input.playedEval >= input.bestEval - 30;
 }
 
+function eloToleranceFactor(playerElo?: number): number {
+  // Notation adaptive: seuils un peu plus larges pour debutant, plus stricts a haut niveau.
+  const elo = Number.isFinite(playerElo) ? Math.max(600, Math.min(2800, Math.round(playerElo as number))) : 1400;
+  const ratio = (elo - 600) / 2200;
+  return 1.22 - ratio * 0.37;
+}
+
 export function classifyMove(input: ClassificationInput): MoveQuality {
   if (isBrilliantMove(input)) {
     return "brilliant";
@@ -60,19 +68,30 @@ export function classifyMove(input: ClassificationInput): MoveQuality {
     return "best";
   }
 
-  if (input.delta <= 20) {
+  const factor = eloToleranceFactor(input.playerElo);
+  const greatThreshold = Math.round(12 * factor);
+  const excellentThreshold = Math.round(32 * factor);
+  const goodThreshold = Math.round(85 * factor);
+  const inaccuracyThreshold = Math.round(165 * factor);
+  const mistakeThreshold = Math.round(320 * factor);
+  const blunderThreshold = Math.round(560 * factor);
+
+  if (input.delta <= greatThreshold) {
+    return "great";
+  }
+  if (input.delta <= excellentThreshold) {
     return "excellent";
   }
-  if (input.delta <= 75) {
+  if (input.delta <= goodThreshold) {
     return "good";
   }
-  if (input.delta <= 150) {
+  if (input.delta <= inaccuracyThreshold) {
     return "inaccuracy";
   }
-  if (input.delta <= 300) {
+  if (input.delta <= mistakeThreshold) {
     return "mistake";
   }
-  if (input.delta <= 520) {
+  if (input.delta <= blunderThreshold) {
     return "blunder";
   }
   return "miss";
@@ -81,6 +100,8 @@ export function classifyMove(input: ClassificationInput): MoveQuality {
 export function qualityOrder(quality: MoveQuality): number {
   switch (quality) {
     case "brilliant":
+      return 9;
+    case "great":
       return 8;
     case "best":
       return 7;
@@ -88,14 +109,16 @@ export function qualityOrder(quality: MoveQuality): number {
       return 6;
     case "good":
       return 5;
-    case "inaccuracy":
+    case "book":
       return 4;
-    case "mistake":
+    case "inaccuracy":
       return 3;
-    case "blunder":
+    case "mistake":
       return 2;
-    case "miss":
+    case "blunder":
       return 1;
+    case "miss":
+      return 0;
     default:
       return 0;
   }
@@ -107,12 +130,16 @@ export function isSevereMistake(quality: MoveQuality): boolean {
 
 export function qualityLabel(quality: MoveQuality): string {
   switch (quality) {
+    case "great":
+      return "Tres bon coup";
     case "best":
       return "Meilleur coup";
     case "excellent":
       return "Excellent";
     case "good":
       return "Bon";
+    case "book":
+      return "Theorie";
     case "inaccuracy":
       return "Imprecision";
     case "mistake":
@@ -138,12 +165,16 @@ export function qualityPresentation(quality: MoveQuality): QualityPresentation {
   switch (quality) {
     case "brilliant":
       return { label: "Brillant", icon: "!!", colorClass: "quality-brilliant" };
+    case "great":
+      return { label: "Tres bon coup", icon: "!", colorClass: "quality-great" };
     case "best":
       return { label: "Meilleur coup", icon: "\u2605", colorClass: "quality-best" };
     case "excellent":
       return { label: "Excellent", icon: "\ud83d\udc4d", colorClass: "quality-excellent" };
     case "good":
       return { label: "Bon", icon: "\u2713", colorClass: "quality-good" };
+    case "book":
+      return { label: "Theorie", icon: "\ud83d\udcd6", colorClass: "quality-book" };
     case "inaccuracy":
       return { label: "Imprecision", icon: "?!", colorClass: "quality-inaccuracy" };
     case "mistake":
